@@ -16,6 +16,86 @@ class CompressionConfig:
     group_dim: int
     symmetric: bool
     enabled: bool = True
+    quant_method: str = "minmax"
+    zero_scale_group_size: int = 0
+    hqq_iters: int = 20
+    hqq_beta: float = 10.0
+    hqq_kappa: float = 1.01
+    hqq_lp_norm: float = 0.7
+
+
+def klotski_weight_config(group_dim=0):
+    """Return the 4-bit HQQ-style config used by Klotski for weights."""
+    return CompressionConfig(
+        num_bits=4, group_size=64, group_dim=group_dim, symmetric=False,
+        quant_method="hqq", zero_scale_group_size=128)
+
+
+def klotski_cache_config(group_dim=2):
+    """Return the 4-bit HQQ-style config used by Klotski for KV cache."""
+    return CompressionConfig(
+        num_bits=4, group_size=64, group_dim=group_dim, symmetric=False,
+        quant_method="hqq", zero_scale_group_size=128)
+
+
+def _hqq_shrink_op(x, beta, p):
+    """
+    HQQ shrink operator:
+    sign(x) * relu(|x| - (1/beta) * |x|^(p-1))
+    """
+    abs_x = torch.abs(x)
+
+    if p == 1.0:
+        threshold = 1.0 / beta
+    else:
+        threshold = (1.0 / beta) * torch.pow(abs_x.clamp(min=1e-12), p - 1.0)
+
+    return torch.sign(x) * torch.nn.functional.relu(abs_x - threshold)
+
+
+def _hqq_solve(data, axis, config):
+    """
+    HQQ-style affine zero-point solver.
+
+    Quantization:
+        q = round(data / scale + zero)
+
+    Dequantization:
+        restored = scale * (q - zero)
+
+    This matches the existing Klotski/FlexGen compressed format.
+    """
+    qmin = 0
+    qmax = 2 ** config.num_bits - 1
+
+    mn = torch.min(data, dim=axis, keepdim=True)[0]
+    mx = torch.max(data, dim=axis, keepdim=True)[0]
+
+    # dequant scale, same as original Klotski-style path
+    scale = (mx - mn).clamp(min=1e-5) / qmax
+    zero = torch.round(-mn / scale).clamp(qmin, qmax)
+
+    beta = config.hqq_beta
+
+    for _ in range(config.hqq_iters):
+        quantized = torch.round(data / scale + zero).clamp(qmin, qmax)
+        restored = scale * (quantized - zero)
+
+        error = _hqq_shrink_op(data - restored, beta, config.hqq_lp_norm)
+
+        # from: q = data / scale + zero
+        # zero = mean(q - (data - error) / scale)
+        zero = torch.mean(
+            quantized - (data - error) / scale,
+            dim=axis,
+            keepdim=True,
+        ).round().clamp(qmin, qmax)
+
+        beta *= config.hqq_kappa
+
+    quantized = torch.round(data / scale + zero).clamp(qmin, qmax)
+
+    return quantized.to(torch.uint8), scale, zero
 
 
 class TorchCompressedDevice:
@@ -32,6 +112,7 @@ class TorchCompressedDevice:
     def allocate(self, shape, dtype, comp_config, pin_memory=None, name=None):
         """Allocate a compressed TorchTensor. Round up the shape to group boundary."""
         assert comp_config.num_bits == 4 and dtype == np.float16
+        assert comp_config.quant_method in ("minmax", "hqq")
 
         group_size, group_dim = comp_config.group_size, comp_config.group_dim
 
@@ -49,10 +130,13 @@ class TorchCompressedDevice:
                            (data, scale, comp_config), self, name=name)
 
     def init_cache_one_gpu_batch(self, config, task, policy):
-        num_head, hidden_size, prompt_len, gen_len, gpu_batch_size = (
-            config.n_head, config.input_dim, task.prompt_len, task.gen_len,
-            policy.gpu_batch_size)
-        shape = (prompt_len + gen_len - 1, gpu_batch_size * num_head, hidden_size // num_head)
+        num_head = TorchDevice._config_num_attention_heads(config)
+        num_kv_head = TorchDevice._config_num_key_value_heads(config)
+        hidden_size = TorchDevice._config_hidden_size(config)
+        prompt_len, gen_len, gpu_batch_size = (
+            task.prompt_len, task.gen_len, policy.gpu_batch_size)
+        shape = (prompt_len + gen_len - 1, gpu_batch_size * num_kv_head,
+                 hidden_size // num_head)
         # NOTE: disable pin_memory due to high memory overhead
         pin_memory = False
         k_cache = self.allocate(shape, np.float16,
@@ -66,10 +150,11 @@ class TorchCompressedDevice:
             return  # Only CPU requires this fp32 workspace
 
         b = policy.gpu_batch_size
-        n_head = config.n_head
-        head_dim = config.input_dim // n_head
+        n_head = TorchDevice._config_num_attention_heads(config)
+        n_kv_head = TorchDevice._config_num_key_value_heads(config)
+        head_dim = TorchDevice._config_hidden_size(config) // n_head
         max_seq_len = task.prompt_len + task.gen_len - 1
-        shape = (max_seq_len, b * n_head, head_dim)
+        shape = (max_seq_len, b * n_kv_head, head_dim)
 
         group_size, group_dim = (
             policy.comp_cache_config.group_size, policy.comp_cache_config.group_dim)
@@ -90,6 +175,7 @@ class TorchCompressedDevice:
             comp_config.group_size, comp_config.num_bits,
             comp_config.group_dim, comp_config.symmetric)
         assert num_bits == 4 and group_size % 2 == 0 and not symmetric
+        assert comp_config.quant_method in ("minmax", "hqq")
 
         if tensor.device.type == "cpu" and tensor.dtype == torch.float16:
             tensor = tensor.float()
@@ -110,14 +196,16 @@ class TorchCompressedDevice:
         data = tensor.view(new_shape)
 
         # Quantize
-        B = 2 ** num_bits - 1
-        mn = torch.min(data, dim=group_dim + 1, keepdim=True)[0]
-        mx = torch.max(data, dim=group_dim + 1, keepdim=True)[0]
-
-        scale = B / (mx - mn)
-        data = data - mn
-        data.mul_(scale)
-        data = data.clamp_(0, B).round_().to(torch.uint8)
+        if comp_config.quant_method == "hqq":
+            data, scale, zero = _hqq_solve(data, group_dim + 1, comp_config)
+        else:
+            B = 2 ** num_bits - 1
+            mn = torch.min(data, dim=group_dim + 1, keepdim=True)[0]
+            mx = torch.max(data, dim=group_dim + 1, keepdim=True)[0]
+            scale = B / (mx - mn).clamp_(min=1e-5)
+            data = data - mn
+            data.mul_(scale)
+            data = data.clamp_(0, B).round_().to(torch.uint8)
 
         # Pack
         left_indices = (
@@ -135,7 +223,10 @@ class TorchCompressedDevice:
         scale_shape = (
             shape[:group_dim] + (num_groups, 2) + shape[group_dim+1:])
         data = data.view(data_shape)
-        scale = torch.cat([scale, mn], dim=group_dim+1).view(scale_shape)
+        if comp_config.quant_method == "hqq":
+            scale = torch.cat([scale, zero], dim=group_dim+1).view(scale_shape)
+        else:
+            scale = torch.cat([scale, mn], dim=group_dim+1).view(scale_shape)
 
         data = TorchTensor.create_from_torch(data, self.base_device)
         scale = TorchTensor.create_from_torch(scale, self.base_device)
@@ -185,9 +276,13 @@ class TorchCompressedDevice:
         data[right_indices] = packed.bitwise_and(0xF)
 
         # Dequantize
-        scale, mn = scale.data.split(1, dim=group_dim + 1)
-        data.div_(scale)
-        data.add_(mn)
+        scale, zero_or_min = scale.data.split(1, dim=group_dim + 1)
+        if comp_config.quant_method == "hqq":
+            data.sub_(zero_or_min)
+            data.mul_(scale)
+        else:
+            data.div_(scale)
+            data.add_(zero_or_min)
 
         # Reshape
         unpad_len = (group_size - tensor.shape[group_dim] % group_size) % group_size
@@ -219,6 +314,7 @@ def get_compressed_indices(tensor, indices, shape):
     comp_config = tensor.data[2]
     group_size, group_dim = comp_config.group_size, comp_config.group_dim
     assert comp_config.num_bits == 4
+    assert comp_config.quant_method in ("minmax", "hqq")
 
     if indices is None:
         indices = list(slice(0, x) for x in shape[:group_dim+1])
@@ -260,6 +356,7 @@ def compress(tensor, config):
     group_size, num_bits, group_dim, symmetric = (
         config.group_size, config.num_bits, config.group_dim, config.symmetric)
     assert num_bits <= 8
+    assert config.quant_method in ("minmax", "hqq")
 
     original_shape = tensor.shape
     num_groups = (original_shape[group_dim] + group_size - 1) // group_size
@@ -283,12 +380,15 @@ def compress(tensor, config):
         data = data * scale
         data = data.clamp_(-B, B).round_().to(torch.int8)
         return data, scale, original_shape
+    elif config.quant_method == "hqq":
+        data, scale, zero = _hqq_solve(data, group_dim + 1, config)
+        return data, scale, zero, original_shape
     else:
         B = 2 ** num_bits - 1
         mn = torch.min(data, dim=group_dim + 1, keepdim=True)[0]
         mx = torch.max(data, dim=group_dim + 1, keepdim=True)[0]
 
-        scale = B / (mx - mn)
+        scale = B / (mx - mn).clamp_(min=1e-5)
         data = data - mn
         data.mul_(scale)
 
@@ -308,6 +408,9 @@ def decompress(packed_data, config):
     if symmetric:
         data, scale, original_shape = packed_data
         data = data / scale
+    elif config.quant_method == "hqq":
+        data, scale, zero, original_shape = packed_data
+        data = scale * (data - zero)
     else:
         data, mn, scale, original_shape = packed_data
         data = data / scale
@@ -344,18 +447,36 @@ def test_simulated_compression():
     print(b[0])
 
 
-def test_real_compression():
-    torch.manual_seed(0)
-    a = torch.normal(0, 1, (32, 1, 1), dtype=torch.float16).cuda()
+# def test_real_compression():
+#     torch.manual_seed(0)
+#     a = torch.normal(0, 1, (32, 1, 1), dtype=torch.float16).cuda()
 
-    config = CompressionConfig(
-        num_bits=4, group_size=32, group_dim=0, symmetric=False)
+#     config = CompressionConfig(
+#         num_bits=4, group_size=32, group_dim=0, symmetric=False)
+#     dev = TorchDevice("cuda:0", 0, 0).compressed_device
+#     packed = dev.compress(a, config)
+#     b = dev.decompress(packed)
+
+#     print(a.flatten())
+#     print(b.flatten())
+
+def test_real_compression():
+    fix_recursive_import()
+    torch.manual_seed(0)
+
+    a = torch.normal(0, 1, (128, 64), dtype=torch.float16).cuda()
+
+    config = klotski_weight_config(group_dim=1)
+
     dev = TorchDevice("cuda:0", 0, 0).compressed_device
     packed = dev.compress(a, config)
     b = dev.decompress(packed)
 
-    print(a.flatten())
-    print(b.flatten())
+    print("a shape:", a.shape)
+    print("b shape:", b.shape)
+    print("max error:", (a - b).abs().max().item())
+    print("mean error:", (a - b).abs().mean().item())
+    print("has nan:", torch.isnan(b).any().item())
 
 
 if __name__ == "__main__":

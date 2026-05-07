@@ -199,8 +199,9 @@ class TorchDevice:
 
         if not policy.compress_cache:
             b = policy.gpu_batch_size
-            n_head = config.n_head
-            head_dim = config.input_dim // n_head
+            n_head = self._config_num_attention_heads(config)
+            n_kv_head = self._config_num_key_value_heads(config)
+            head_dim = self._config_hidden_size(config) // n_head
             max_seq_len = task.prompt_len + task.gen_len - 1
             self.attention_compute_workspace = []
             self.workspace_pt = 0
@@ -208,7 +209,7 @@ class TorchDevice:
             # We currently separate SelfAttention and MLP as two layers,
             # so we only need one workspace instead of two.
             for i in range(1 if policy.sep_layer else 2):
-                shape = (max_seq_len, b * n_head, head_dim)
+                shape = (max_seq_len, b * n_kv_head, head_dim)
                 k_cache = self.allocate(shape, np.float32, pin_memory=False)
                 v_cache = self.allocate(shape, np.float32, pin_memory=False)
                 self.attention_compute_workspace.append((k_cache, v_cache))
@@ -223,6 +224,71 @@ class TorchDevice:
 
     def del_attention_compute_workspace(self):
         self.attention_compute_workspace = None
+
+    @staticmethod
+    def _config_hidden_size(config):
+        if hasattr(config, "input_dim"):
+            return config.input_dim
+        return config.hidden_size
+
+    @staticmethod
+    def _config_num_attention_heads(config):
+        if hasattr(config, "n_head"):
+            return config.n_head
+        return config.num_attention_heads
+
+    @staticmethod
+    def _config_num_key_value_heads(config):
+        return getattr(config, "num_key_value_heads",
+                       TorchDevice._config_num_attention_heads(config))
+
+    @staticmethod
+    def _maybe_decompress(tensor):
+        if tensor.device.device_type == DeviceType.COMPRESSED:
+            return tensor.device.decompress(tensor)
+        return tensor.data
+
+    @staticmethod
+    def _rms_norm(data, weight, eps):
+        out = data.float()
+        variance = out.pow(2).mean(dim=-1, keepdim=True)
+        out = out * torch.rsqrt(variance + eps)
+        return (weight * out.to(data.dtype))
+
+    @staticmethod
+    def _rotate_half(x):
+        x1 = x[..., :x.shape[-1] // 2]
+        x2 = x[..., x.shape[-1] // 2:]
+        return torch.cat((-x2, x1), dim=-1)
+
+    @staticmethod
+    def _apply_rope(q, k, position_ids, rope_theta):
+        # q: (b, s, n_head, head_dim), k: (b, s, n_kv_head, head_dim)
+        head_dim = q.shape[-1]
+        inv_freq = 1.0 / (rope_theta ** (
+            torch.arange(0, head_dim, 2, dtype=torch.float32, device=q.device) / head_dim))
+        freqs = torch.einsum("bs,d->bsd", position_ids.float(), inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos().unsqueeze(2).to(q.dtype)
+        sin = emb.sin().unsqueeze(2).to(q.dtype)
+        q = (q * cos) + (TorchDevice._rotate_half(q) * sin)
+        k = (k * cos) + (TorchDevice._rotate_half(k) * sin)
+        return q, k
+
+    @staticmethod
+    def _repeat_kv(x, n_rep):
+        # x: (b, n_kv_head, s, head_dim)
+        if n_rep == 1:
+            return x
+        b, n_kv_head, s, head_dim = x.shape
+        x = x[:, :, None, :, :].expand(b, n_kv_head, n_rep, s, head_dim)
+        return x.reshape(b, n_kv_head * n_rep, s, head_dim)
+
+    @staticmethod
+    def _position_ids_from_mask(attention_mask, tgt_s):
+        position_ids = attention_mask.long().cumsum(dim=1) - 1
+        position_ids.masked_fill_(attention_mask == 0, 0)
+        return position_ids[:, -tgt_s:]
 
     def gen_attention_mask(self, token_ids, pad_token_id, donate):
         data = token_ids.data.ne(pad_token_id)
@@ -285,15 +351,213 @@ class TorchDevice:
         return TorchTensor.create_from_torch(ids, self)
 
     def init_cache_one_gpu_batch(self, config, task, policy):
-        num_head, hidden_size, prompt_len, gen_len, gpu_batch_size = (
-            config.n_head, config.input_dim, task.prompt_len, task.gen_len,
-            policy.gpu_batch_size)
-        shape = (prompt_len + gen_len - 1, gpu_batch_size * num_head, hidden_size // num_head)
+        num_head = self._config_num_attention_heads(config)
+        num_kv_head = self._config_num_key_value_heads(config)
+        hidden_size = self._config_hidden_size(config)
+        prompt_len, gen_len, gpu_batch_size = (
+            task.prompt_len, task.gen_len, policy.gpu_batch_size)
+        shape = (prompt_len + gen_len - 1, gpu_batch_size * num_kv_head,
+                 hidden_size // num_head)
         # NOTE: disable pin_memory due to high memory overhead
         pin_memory = False
         k_cache = self.allocate(shape, np.float16, pin_memory=pin_memory)
         v_cache = self.allocate(shape, np.float16, pin_memory=pin_memory)
         return k_cache, v_cache
+
+    def mixtral_input_embed(self, inputs, w_token, donate):
+        w_token = self._maybe_decompress(w_token)
+        data = F.embedding(inputs.data, w_token)
+        if donate[0]: inputs.delete()
+        return TorchTensor.create_from_torch(data, self)
+
+    def mixtral_output_embed(self, inputs, w_norm, w_lm_head, donate,
+                             do_sample, temperature, rms_norm_eps=1e-5):
+        w_lm_head = self._maybe_decompress(w_lm_head)
+        hidden = self._rms_norm(inputs.data, w_norm.data, rms_norm_eps)
+        if donate[0]: inputs.delete()
+
+        logits = F.linear(hidden, w_lm_head)
+        last_token_logits = logits[:, -1, :]
+        if do_sample and not temperature < 1e-5:
+            probs = torch.softmax(last_token_logits / temperature, dim=-1)
+            ids = torch.multinomial(probs, num_samples=1)
+        else:
+            ids = last_token_logits.argmax(dim=1, keepdim=True)
+        return TorchTensor.create_from_torch(ids, self)
+
+    def mixtral_attention(self, inputs, attention_mask, w_q, w_k, w_v, w_o,
+                          w_norm, n_head, n_kv_head, rope_theta, donate,
+                          compress_cache, comp_config, rms_norm_eps=1e-5):
+        """Mixtral attention for prefill: RMSNorm + RoPE + GQA."""
+        w_q = self._maybe_decompress(w_q)
+        w_k = self._maybe_decompress(w_k)
+        w_v = self._maybe_decompress(w_v)
+        w_o = self._maybe_decompress(w_o)
+
+        b, s, h = inputs.shape
+        head_dim = h // n_head
+        n_rep = n_head // n_kv_head
+        scaling = head_dim ** -0.5
+
+        hidden = self._rms_norm(inputs.data, w_norm.data, rms_norm_eps)
+        q = F.linear(hidden, w_q).view(b, s, n_head, head_dim)
+        k = F.linear(hidden, w_k).view(b, s, n_kv_head, head_dim)
+        v = F.linear(hidden, w_v).view(b, s, n_kv_head, head_dim)
+
+        position_ids = self._position_ids_from_mask(attention_mask.data, s)
+        q, k = self._apply_rope(q, k, position_ids, rope_theta)
+
+        q = q.transpose(1, 2) * scaling
+        k_cache_store = k.permute(1, 0, 2, 3).reshape(s, b * n_kv_head, head_dim)
+        v_cache_store = v.permute(1, 0, 2, 3).reshape(s, b * n_kv_head, head_dim)
+        k = self._repeat_kv(k.transpose(1, 2), n_rep)
+        v = self._repeat_kv(v.transpose(1, 2), n_rep)
+
+        attn_weights = torch.matmul(q, k.transpose(2, 3))
+        idx = torch.arange(s, device=self.dev)
+        causal_mask = (idx <= idx.view(s, 1)).view(1, 1, s, s)
+        mask = attention_mask.data.view(b, 1, 1, s) & causal_mask
+        attn_weights = torch.where(mask, attn_weights, -1e4)
+        attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q.dtype)
+
+        value = torch.matmul(attn_weights, v)
+        value = value.transpose(1, 2).reshape(b, s, h)
+        value = F.linear(value, w_o)
+        value.add_(inputs.data)
+
+        if donate[0]: inputs.delete()
+        if donate[1]: attention_mask.delete()
+
+        if compress_cache:
+            k_cache_store = self.compressed_device.compress(k_cache_store, comp_config)
+            v_cache_store = self.compressed_device.compress(v_cache_store, comp_config)
+        else:
+            k_cache_store = TorchTensor.create_from_torch(k_cache_store, self)
+            v_cache_store = TorchTensor.create_from_torch(v_cache_store, self)
+
+        return TorchTensor.create_from_torch(value, self), k_cache_store, v_cache_store
+
+    def mixtral_attention_gen(self, inputs, attention_mask, w_q, w_k, w_v, w_o,
+                              w_norm, n_head, n_kv_head, rope_theta,
+                              k_cache, v_cache, donate, compress_cache,
+                              comp_config, rms_norm_eps=1e-5):
+        """Mixtral attention for decode with compact GQA KV cache."""
+        w_q = self._maybe_decompress(w_q)
+        w_k = self._maybe_decompress(w_k)
+        w_v = self._maybe_decompress(w_v)
+        w_o = self._maybe_decompress(w_o)
+
+        b, tgt_s, h = inputs.shape
+        src_s = attention_mask.shape[1]
+        head_dim = h // n_head
+        n_rep = n_head // n_kv_head
+        scaling = head_dim ** -0.5
+
+        hidden = self._rms_norm(inputs.data, w_norm.data, rms_norm_eps)
+        q = F.linear(hidden, w_q).view(b, tgt_s, n_head, head_dim)
+        k_new = F.linear(hidden, w_k).view(b, tgt_s, n_kv_head, head_dim)
+        v_new = F.linear(hidden, w_v).view(b, tgt_s, n_kv_head, head_dim)
+
+        position_ids = self._position_ids_from_mask(attention_mask.data, tgt_s)
+        q, k_new = self._apply_rope(q, k_new, position_ids, rope_theta)
+
+        q = q.transpose(1, 2) * scaling
+        k_new_store = k_new.permute(1, 0, 2, 3).reshape(
+            tgt_s, b * n_kv_head, head_dim)
+        v_new_store = v_new.permute(1, 0, 2, 3).reshape(
+            tgt_s, b * n_kv_head, head_dim)
+
+        if compress_cache:
+            k = k_cache.device.decompress(k_cache)[:src_s]
+            v = v_cache.device.decompress(v_cache)[:src_s]
+        else:
+            k = k_cache.data[:src_s]
+            v = v_cache.data[:src_s]
+        k[src_s - tgt_s:src_s] = k_new_store
+        v[src_s - tgt_s:src_s] = v_new_store
+
+        k = k.view(src_s, b, n_kv_head, head_dim).permute(1, 2, 0, 3)
+        v = v.view(src_s, b, n_kv_head, head_dim).permute(1, 2, 0, 3)
+        k = self._repeat_kv(k, n_rep)
+        v = self._repeat_kv(v, n_rep)
+
+        attn_weights = torch.matmul(q, k.transpose(2, 3))
+        mask = attention_mask.data.view(b, 1, 1, src_s)
+        if tgt_s > 1:
+            q_pos = torch.arange(src_s - tgt_s, src_s, device=self.dev)
+            k_pos = torch.arange(src_s, device=self.dev)
+            causal_mask = (k_pos <= q_pos.view(tgt_s, 1)).view(1, 1, tgt_s, src_s)
+            mask = mask & causal_mask
+        attn_weights = torch.where(mask, attn_weights, -1e4)
+        attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q.dtype)
+
+        value = torch.matmul(attn_weights, v)
+        value = value.transpose(1, 2).reshape(b, tgt_s, h)
+        value = F.linear(value, w_o)
+        value.add_(inputs.data)
+
+        if donate[0]: inputs.delete()
+        if donate[1]: attention_mask.delete()
+
+        if compress_cache:
+            k_new_store = self.compressed_device.compress(k_new_store, comp_config)
+            v_new_store = self.compressed_device.compress(v_new_store, comp_config)
+        else:
+            k_new_store = TorchTensor.create_from_torch(k_new_store, self)
+            v_new_store = TorchTensor.create_from_torch(v_new_store, self)
+
+        return TorchTensor.create_from_torch(value, self), k_new_store, v_new_store
+
+    def mixtral_gate(self, inputs, w_gate, top_k, donate):
+        w_gate = self._maybe_decompress(w_gate)
+        logits = F.linear(inputs.data, w_gate)
+        routing_weights = F.softmax(logits.float(), dim=-1)
+        routing_weights, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
+        routing_weights = routing_weights / routing_weights.sum(dim=-1, keepdim=True)
+        if donate[0]: inputs.delete()
+        return (
+            TorchTensor.create_from_torch(routing_weights.to(inputs.dtype), self),
+            TorchTensor.create_from_torch(selected_experts.to(torch.int64), self),
+        )
+
+    def mixtral_expert(self, inputs, w1, w2, w3, donate):
+        w1 = self._maybe_decompress(w1)
+        w2 = self._maybe_decompress(w2)
+        w3 = self._maybe_decompress(w3)
+        hidden = F.silu(F.linear(inputs.data, w1)) * F.linear(inputs.data, w3)
+        out = F.linear(hidden, w2)
+        if donate[0]: inputs.delete()
+        return TorchTensor.create_from_torch(out, self)
+
+    def mixtral_moe(self, inputs, w_norm, w_gate, experts, top_k, donate,
+                    rms_norm_eps=1e-5):
+        """Reference Mixtral MoE path. Klotski can use gate/expert APIs for scheduling."""
+        residual = inputs.data
+        hidden = self._rms_norm(inputs.data, w_norm.data, rms_norm_eps)
+        logits = F.linear(hidden, self._maybe_decompress(w_gate))
+        routing_weights = F.softmax(logits.float(), dim=-1)
+        routing_weights, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
+        routing_weights = routing_weights / routing_weights.sum(dim=-1, keepdim=True)
+
+        flat_hidden = hidden.reshape(-1, hidden.shape[-1])
+        flat_experts = selected_experts.reshape(-1, top_k)
+        flat_weights = routing_weights.reshape(-1, top_k)
+        out = torch.zeros_like(flat_hidden)
+        for expert_id, (w1, w2, w3) in enumerate(experts):
+            mask = flat_experts == expert_id
+            if not mask.any():
+                continue
+            token_idx, slot_idx = torch.where(mask)
+            expert_in = flat_hidden[token_idx]
+            expert_out = self.mixtral_expert(
+                TorchTensor.create_from_torch(expert_in, self), w1, w2, w3,
+                [False]).data
+            out[token_idx] += expert_out * flat_weights[token_idx, slot_idx].to(expert_out.dtype).unsqueeze(-1)
+
+        out = out.view_as(hidden)
+        out.add_(residual)
+        if donate[0]: inputs.delete()
+        return TorchTensor.create_from_torch(out, self)
 
     def mha(self, inputs, attention_mask, w_q, b_q, w_k, b_k, w_v, b_v,
             w_out, b_out, w_ln, b_ln, n_head, donate, compress_cache, comp_config):
@@ -665,10 +929,13 @@ class TorchDisk:
             os.remove(tensor.data)
 
     def init_cache_one_gpu_batch(self, config, task, policy):
-        num_head, hidden_size, prompt_len, gen_len, gpu_batch_size = (
-            config.n_head, config.input_dim, task.prompt_len, task.gen_len,
-            policy.gpu_batch_size)
-        shape = (prompt_len + gen_len - 1, gpu_batch_size * num_head, hidden_size // num_head)
+        num_head = TorchDevice._config_num_attention_heads(config)
+        num_kv_head = TorchDevice._config_num_key_value_heads(config)
+        hidden_size = TorchDevice._config_hidden_size(config)
+        prompt_len, gen_len, gpu_batch_size = (
+            task.prompt_len, task.gen_len, policy.gpu_batch_size)
+        shape = (prompt_len + gen_len - 1, gpu_batch_size * num_kv_head,
+                 hidden_size // num_head)
         k_cache = self.allocate(shape, np.float16)
         v_cache = self.allocate(shape, np.float16)
         return k_cache, v_cache
@@ -736,19 +1003,22 @@ class TorchMixedDevice:
                 x.delete()
 
     def init_cache_one_gpu_batch(self, config, task, policy):
-        num_head, hidden_size, prompt_len, gen_len, gpu_batch_size = (
-            config.n_head, config.input_dim, task.prompt_len, task.gen_len,
-            policy.gpu_batch_size)
-        shape = (prompt_len + gen_len - 1, gpu_batch_size * num_head, hidden_size // num_head)
+        num_head = TorchDevice._config_num_attention_heads(config)
+        num_kv_head = TorchDevice._config_num_key_value_heads(config)
+        hidden_size = TorchDevice._config_hidden_size(config)
+        prompt_len, gen_len, gpu_batch_size = (
+            task.prompt_len, task.gen_len, policy.gpu_batch_size)
+        shape = (prompt_len + gen_len - 1, gpu_batch_size * num_kv_head,
+                 hidden_size // num_head)
 
-        # We have to round to a multiple of `num_head`
+        # We have to round to a multiple of `num_kv_head`
         if policy.cache_disk_percent == 0:
-            len_gpu = int(shape[SEG_DIM] * policy.cache_gpu_percent / 100) // num_head * num_head
+            len_gpu = int(shape[SEG_DIM] * policy.cache_gpu_percent / 100) // num_kv_head * num_kv_head
             len_cpu = shape[SEG_DIM]  - len_gpu
             len_disk = 0
         else:
-            len_gpu = int(shape[SEG_DIM] * policy.cache_gpu_percent / 100) // num_head * num_head
-            len_cpu = int(shape[SEG_DIM] * policy.cache_cpu_percent / 100) // num_head * num_head
+            len_gpu = int(shape[SEG_DIM] * policy.cache_gpu_percent / 100) // num_kv_head * num_kv_head
+            len_cpu = int(shape[SEG_DIM] * policy.cache_cpu_percent / 100) // num_kv_head * num_kv_head
             len_disk = shape[SEG_DIM] - len_gpu - len_cpu
         lens = [len_gpu, len_cpu, len_disk]
 

@@ -89,6 +89,78 @@ def get_choice(cur_percent, percents, choices):
     return choices[-1]
 
 
+def _quant_cache_tag(comp_config):
+    return (
+        f"{comp_config.quant_method}-"
+        f"nb{comp_config.num_bits}-"
+        f"gs{comp_config.group_size}-"
+        f"gd{comp_config.group_dim}-"
+        f"sym{int(comp_config.symmetric)}-"
+        f"zsg{getattr(comp_config, 'zero_scale_group_size', 0)}-"
+        f"it{getattr(comp_config, 'hqq_iters', 0)}-"
+        f"beta{getattr(comp_config, 'hqq_beta', 0)}-"
+        f"kappa{getattr(comp_config, 'hqq_kappa', 0)}-"
+        f"lp{getattr(comp_config, 'hqq_lp_norm', 0)}"
+    )
+
+
+def _quant_cache_paths(filename, comp_config):
+    cache_dir = os.path.join(os.path.dirname(filename), ".flexllmgen_quant_cache")
+    base = os.path.basename(filename)
+    tag = _quant_cache_tag(comp_config)
+    prefix = os.path.join(cache_dir, f"{base}.{tag}")
+    return cache_dir, prefix + ".data.npy", prefix + ".scale.npy", prefix + ".meta.npy"
+
+
+def _quant_cache_meta(filename):
+    stat = os.stat(filename)
+    return np.array([stat.st_size, stat.st_mtime_ns], dtype=np.int64)
+
+
+def _load_quant_cache(weight, filename, data_path, scale_path, meta_path):
+    if not (os.path.exists(data_path) and
+            os.path.exists(scale_path) and
+            os.path.exists(meta_path)):
+        return False
+    if not np.array_equal(np.load(meta_path), _quant_cache_meta(filename)):
+        return False
+
+    data_np = np.load(data_path)
+    scale_np = np.load(scale_path)
+    data_tensor, scale_tensor, _ = weight.data
+    if tuple(data_np.shape) != tuple(data_tensor.shape):
+        return False
+    if tuple(scale_np.shape) != tuple(scale_tensor.shape):
+        return False
+
+    data_tensor.load_from_np(data_np)
+    scale_tensor.load_from_np(scale_np)
+    return True
+
+
+def _tensor_to_np(tensor):
+    if tensor.device.device_type == DeviceType.DISK:
+        return np.load(tensor.data)
+    return tensor.data.detach().cpu().numpy()
+
+
+def _save_quant_cache(weight, filename, cache_dir, data_path, scale_path, meta_path):
+    os.makedirs(cache_dir, exist_ok=True)
+    data_tensor, scale_tensor, _ = weight.data
+    tmp_data_path = data_path + ".tmp"
+    tmp_scale_path = scale_path + ".tmp"
+    tmp_meta_path = meta_path + ".tmp"
+    with open(tmp_data_path, "wb") as fout:
+        np.save(fout, _tensor_to_np(data_tensor))
+    with open(tmp_scale_path, "wb") as fout:
+        np.save(fout, _tensor_to_np(scale_tensor))
+    with open(tmp_meta_path, "wb") as fout:
+        np.save(fout, _quant_cache_meta(filename))
+    os.replace(tmp_data_path, data_path)
+    os.replace(tmp_scale_path, scale_path)
+    os.replace(tmp_meta_path, meta_path)
+
+
 def init_weight_list(weight_specs, policy, env):
     dev_percents = [policy.w_disk_percent, policy.w_cpu_percent, policy.w_gpu_percent]
     dev_choices = [env.disk, env.cpu, env.gpu]
@@ -121,7 +193,12 @@ def init_weight_list(weight_specs, policy, env):
                 shape, dtype, policy.comp_weight_config, pin_memory=pin_memory)
 
             if DUMMY_WEIGHT not in filename:
-                weight.load_from_np_file(weight_specs[i][2])
+                cache_dir, data_path, scale_path, meta_path = _quant_cache_paths(
+                    filename, policy.comp_weight_config)
+                if not _load_quant_cache(weight, filename, data_path, scale_path, meta_path):
+                    weight.load_from_np_file(filename)
+                    _save_quant_cache(
+                        weight, filename, cache_dir, data_path, scale_path, meta_path)
             else:
                 for i in range(2):
                     x = weight.data[i]
