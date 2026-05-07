@@ -86,6 +86,8 @@ def run_case(args, batch_size):
         cmd.extend(["--expert-correlation-input", args.expert_correlation_input])
     if args.hot_expert_k is not None:
         cmd.extend(["--hot-expert-k", str(args.hot_expert_k)])
+    if args.adjust_expert_order:
+        cmd.append("--adjust-expert-order")
 
     start = time.perf_counter()
     proc = subprocess.run(
@@ -125,6 +127,8 @@ def run_case(args, batch_size):
             "compress_cache": args.compress_cache,
             "pin_weight": args.pin_weight,
             "multi_batch_shared_experts": args.multi_batch_shared_experts,
+            "hot_expert_prefetch": args.hot_expert_prefetch,
+            "adjust_expert_order": args.adjust_expert_order,
         })
     return row
 
@@ -165,6 +169,7 @@ def main():
     parser.add_argument("--hot-expert-prefetch", action="store_true")
     parser.add_argument("--expert-correlation-input")
     parser.add_argument("--hot-expert-k", type=int)
+    parser.add_argument("--adjust-expert-order", action="store_true")
     parser.add_argument("--compress-weight", action="store_true")
     parser.add_argument("--compress-cache", action="store_true")
     parser.add_argument("--output", default="mixtral_moe_batch_sweep.csv")
