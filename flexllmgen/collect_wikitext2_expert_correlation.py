@@ -15,6 +15,11 @@ from transformers import AutoTokenizer
 
 from flexllmgen.mixtral_new import _hf_mixtral_name
 
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+DEFAULT_MIXTRAL_WEIGHT_PATH = os.path.join(REPO_ROOT, "mixtral_weights")
+DEFAULT_MIXTRAL_OFFLOAD_DIR = os.path.join(REPO_ROOT, "mixtral_offload_dir")
+SAFE_MIXTRAL_PERCENT = [0, 0, 100, 0, 100, 0]
+
 
 def load_wikitext2_texts(split, cache_dir, local_files_only):
     try:
@@ -68,10 +73,10 @@ def write_prompts(path, prompts):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--repo-root", default="/home/xhz/FlexLLMGen")
+    parser.add_argument("--repo-root", default=REPO_ROOT)
     parser.add_argument("--model", default="mistralai/Mixtral-8x7B-v0.1")
-    parser.add_argument("--path", default="~/mixtral_weights")
-    parser.add_argument("--offload-dir", default="~/mixtral_offload_dir")
+    parser.add_argument("--path", default=DEFAULT_MIXTRAL_WEIGHT_PATH)
+    parser.add_argument("--offload-dir", default=DEFAULT_MIXTRAL_OFFLOAD_DIR)
     parser.add_argument("--split", default="train")
     parser.add_argument("--dataset-cache-dir")
     parser.add_argument("--allow-download", action="store_true")
@@ -81,7 +86,7 @@ def main():
     parser.add_argument("--gen-len", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--percent", nargs="+", type=int,
-                        default=[0, 100, 100, 0, 100, 0])
+                        default=SAFE_MIXTRAL_PERCENT)
     parser.add_argument("--pin-weight", default="false")
     parser.add_argument("--multi-batch-shared-experts", default="false")
     parser.add_argument("--compress-weight", action="store_true")

@@ -1,0 +1,426 @@
+ 
+
+上海交通大学学位论文[A1.1]
+
+
+面向混合专家模型的分层参数卸载策略研究
+
+
+
+
+	 
+姓    名：	薛恒之
+学    号： 522031910662
+导    师：[A2.1] 郑圣安
+学    院：计算机学院
+专业名称：[A3.1] 软件工程
+申请学位层次：[A4.1] 学士
+   
+
+2026年5月
+ 
+
+
+A Dissertation Submitted to[A5.1] 
+Shanghai Jiao Tong University for the Degree of Bachelor 
+
+
+Hierarchical Parameter Offloading for Mixture-of-Experts Model Inference
+
+	Author:	Xue Hengzhi
+	Supervisor:	Zheng Shengan
+
+  
+
+
+School of Computer Science
+Shanghai Jiao Tong University
+Shanghai, P.R.China
+May, 2026
+ 
+上海交通大学
+学位论文原创性声明[A6.1]
+
+本人郑重声明：所呈交的学位论文，是本人在导师的指导下，独立进行研究工作所取得的成果。除文中已经注明引用的内容外，本论文不包含任何其他个人或集体已经发表或撰写过的作品成果。对本文的研究做出重要贡献的个人和集体，已在文中以适当方式予以致谢。若在论文撰写过程中使用了人工智能工具，本人已遵循《上海交通大学关于在教育教学中使用AI的规范》，确保人工智能生成内容的应用场景、引用范围及标注方式均符合规定，并杜绝学术不端行为。本人完全知晓本声明的法律后果由本人承担。
+
+                            学位论文作者签名：
+                            日期： 2026年 5月 8日[A7.1]
+
+上海交通大学
+学位论文使用授权书[A8.1]
+
+本人同意学校保留并向国家有关部门或机构送交论文的复印件和电子版，允许论文被查阅和借阅。
+本学位论文属于 ：
+☑公开论文
+□内部论文，保密□1年/□2年/□3年，过保密期后适用本授权书。 
+□秘密论文，保密    年（不超过10年），过保密期后适用本授权书。
+□机密论文，保密    年（不超过20年），过保密期后适用本授权书。[A9.1]
+         （请在以上方框内选择打“√”）
+
+学位论文作者签名：              [A10.1] 指导教师签名：[A11.1]
+    日期：   2026年  5月  8日        日期：    年   月   日 
+摘 要
+随着大语言模型参数规模的持续增长，混合专家模型（Mixture-of-Experts，MoE）凭借稀疏激活机制，在提升模型容量的同时有效降低了单次推理计算开销，已成为当前大模型的重要发展方向。然而，MoE 模型包含大量专家参数，其推理过程中存在显著的显存占用与数据传输压力。在显存资源有限的环境下，专家参数需要频繁在 GPU、CPU 内存与外部存储之间动态迁移，导致推理过程中出现严重的 I/O 开销与计算等待问题，从而限制了模型部署效率与推理性能。
+本文围绕混合专家模型推理场景下的参数卸载与调度问题展开研究，设计并实现了一种面向 MoE 模型的分层参数卸载策略。系统基于 GPU、CPU 与 NVMe SSD 组成的异构分层存储架构，对模型参数进行动态管理与调度。针对 MoE 推理过程中专家参数访问稀疏、动态变化明显等特点，本文重点研究了专家参数冷热划分、多批次流水调度、异步参数预取以及计算与数据传输重叠执行等关键技术，以降低参数加载带来的额外开销，提高系统整体资源利用率。
+在实现过程中，完成了混合专家模型在分层存储环境下的推理适配，实现了专家参数的动态卸载与加载机制，并对不同批大小、不同存储层次以及不同卸载配置下的推理性能进行了实验分析。实验结果表明，基于多批次共享专家加载的调度方式能够显著降低重复专家参数加载开销，在相同卸载配置下有效提升 MoE 模型推理吞吐性能。同时，本文进一步实现了热点专家预测、专家关系表统计、异步预取与执行顺序重排等机制，并通过实验分析了其在当前实现下的性能影响。实验结果显示，热点专家预测在 prefill 阶段具有较高预测精度，但在 decode 阶段仍存在覆盖率不足的问题；在同步或预取窗口较短的实现中，额外预取开销可能抵消部分性能收益。相关实验为后续进一步实现更完整的专家感知多批次流水调度提供了工程基础与分析依据。
+
+关键词：混合专家模型，参数卸载，分层存储，MoE 推理
+ 
+ABSTRACT[A12.1]
+With the continuous growth in the parameter scale of large language models, Mixture-of-Experts (MoE) models have become an important development direction for modern large-scale models due to their sparse activation mechanism, which significantly increases model capacity while reducing the computational cost of a single inference step. However, MoE models contain a large number of expert parameters, resulting in substantial GPU memory consumption and data transfer overhead during inference. Under limited GPU memory conditions, expert parameters must be frequently migrated among GPU memory, CPU memory, and external storage devices, leading to severe I/O overhead and computation stalls during inference, thereby limiting deployment efficiency and inference performance.
+This thesis focuses on the problem of parameter offloading and scheduling in MoE model inference and proposes a hierarchical parameter offloading strategy designed for MoE models. The system is built upon a heterogeneous hierarchical storage architecture consisting of GPU memory, CPU memory, and NVMe SSD storage, enabling dynamic management and scheduling of model parameters. Considering the sparse and dynamically changing access patterns of expert parameters during MoE inference, this work mainly investigates several key techniques, including hot and cold expert classification, multi-batch pipeline scheduling, asynchronous parameter prefetching, and overlapping computation with data transfer, in order to reduce the overhead caused by parameter loading and improve overall system resource utilization.
+In the implementation phase, this work adapts MoE model inference to a hierarchical storage environment and realizes dynamic offloading and loading mechanisms for expert parameters. Extensive experiments are conducted under different batch sizes, storage hierarchies, and offloading configurations to evaluate inference performance. Experimental results demonstrate that the proposed hierarchical parameter offloading strategy can effectively alleviate GPU memory capacity limitations, reduce waiting overhead caused by parameter migration, improve GPU utilization, and enhance the inference throughput of MoE models under resource-constrained hardware environments.
+
+
+[A13.1]Key words:[A14.1] Mixture-of-Experts Models, Parameter Offloading, Hierarchical Storage Architecture, MoE Inference
+ 
+目  录
+摘 要	I
+ABSTRACT	II
+第一章 绪论	1
+1.1 引言	1
+1.2 本文研究主要内容	3
+1.3 本文研究意义	3
+1.4 本章小结	4
+第二章 研究现状	5
+2.1 大语言模型推理系统	5
+2.2 参数卸载与分层存储技术	6
+2.3 混合专家模型结构与推理挑战	7
+2.4 面向 MoE 的专家缓存与卸载研究	8
+2.5 现有研究不足与本文切入点	9
+2.6 本章小结	11
+2.2 字数要求	11
+2.2.1 本科论文要求	11
+2.3 本章小结	11
+第三章 图表、公式格式	12
+3.1 图表格式	12
+3.2 公式格式	14
+3.3 本章小结	14
+第四章 全文总结	15
+4.1 主要结论	15
+4.2 研究展望	15
+参 考 文 献	16
+符号与标记（附录1）	18
+攻读学位期间学术论文和科研成果目录	19
+致  谢	20
+ 
+第一章 绪论[A16.1]
+1.1 引言
+近年来，随着深度学习技术与计算硬件能力的快速发展，大语言模型（Large Language Models, LLMs）在自然语言处理、代码生成、知识问答等任务中展现出优异性能[5][6][7]。以 GPT、Llama、Mixtral 等为代表的大规模语言模型不断扩大参数规模与上下文建模能力，在提升模型表达能力的同时，也显著提高了模型训练与推理阶段的资源需求。随着模型参数规模从数十亿增长至数千亿级别，传统单卡 GPU 已难以满足大模型推理阶段的显存需求，模型部署成本与推理效率问题逐渐成为当前研究的重要方向。
+为在控制计算量的同时进一步提升模型容量，混合专家模型（Mixture-of-Experts, MoE）通过稀疏激活（Sparse Activation）机制，仅激活部分专家参与计算，从而在保持较低计算开销的基础上显著提高模型参数规模[3][4]。MoE 模型通常包含多个专家（Experts），每个 token 在每一层仅被路由到 top-k 个专家进行计算，因此相比传统稠密 Transformer 模型，其参数规模能够大幅扩展，而单次推理计算量增长相对有限。Switch Transformer 与 Mixtral 等研究表明，MoE 架构能够在较低计算成本下实现更强模型能力，已成为当前大规模语言模型的重要发展方向之一[8]。
+然而，MoE 模型在推理阶段面临比传统稠密模型更加复杂的系统挑战。首先，MoE 模型整体参数规模极大，其中专家参数占据主要部分。已有研究表明，在部分 MoE 模型中，专家参数占模型总参数量的比例最高可达 99%[9]。在单机单卡部署场景下，GPU 显存容量有限，通常无法同时容纳全部专家参数，因此需要依赖 GPU、CPU 内存以及 NVMe SSD 等构成的分层存储体系对模型参数进行动态管理。
+与此同时，MoE 推理过程中专家访问模式具有明显的动态性与稀疏性。不同输入 token 所激活的专家存在较大差异，部分专家可能被频繁访问，而另一些专家长期处于低频使用状态。这种动态路由机制导致专家参数加载与缓存策略难以静态确定，从而使 MoE 推理的瓶颈逐渐由计算转向数据传输与 I/O 开销。相比 GPU 较高的计算吞吐能力，专家权重在 CPU 内存或 SSD 与 GPU 显存之间通过 PCIe 等总线进行传输时具有更高延迟，容易在推理流水线中产生大量 GPU 空泡（Bubble），最终导致 GPU 利用率下降与推理吞吐性能受限。
+为缓解显存容量不足问题，参数卸载（Offloading）技术已成为当前大模型推理系统的重要研究方向之一[1][10][11][12]。其核心思想是将暂时不参与计算的张量（包括模型权重与 KV Cache）放置于容量更大但访问速度较慢的存储层级中，例如 CPU 内存或 NVMe SSD，并在 GPU 计算当前阶段时异步预取下一阶段所需张量，从而实现数据传输与计算过程的重叠，降低 I/O 等待带来的性能损失。针对传统稠密 Transformer 模型，层级卸载与流水化预取机制已经形成较为成熟的方案。例如，通过在计算当前层时并行预取下一层参数，可以使 OPT 等大规模稠密模型在有限显存条件下仍维持较高推理吞吐性能[1]。
+但当上述稠密模型中的统一预取机制直接迁移到 MoE 场景时，其优化效果会明显下降。由于 MoE 层中的 FFN 被替换为多个专家集合，而具体参与计算的专家由门控网络动态决定，因此下一阶段所需参数不再是固定且连续的权重集合，而是动态变化的少量专家子集。如果仍采用统一预取策略，则可能出现两种问题：一方面，为保证计算连续性而预取大量专家，会造成 PCIe 带宽浪费与显存占用增加；另一方面，若预取数量不足，则可能导致关键专家无法及时到达 GPU，从而引入额外等待并降低系统吞吐性能。
+围绕 MoE 推理优化，国内外已有研究从不同角度尝试降低 I/O 开销对系统性能的影响。一类工作重点研究更细粒度的专家缓存与预取机制，通过分析专家访问模式提高热点专家缓存命中率[13]；另一类工作则强调 CPU-GPU 异构协同，通过减少数据搬运或将部分计算下沉至 CPU 来降低 GPU 等待时间[11]。然而，受限于 PCIe 带宽与存储访问延迟，GPU 计算速度通常仍显著快于数据传输速度，仅依赖局部预取优化或异构协同往往难以完全消除关键路径上的 I/O 等待，推理流水线中的 GPU 空泡问题依然较为明显。
+基于上述背景，本文围绕显存资源受限环境下混合专家模型的推理优化问题展开研究，重点关注 MoE 推理场景中的分层参数卸载与执行调度机制。本文基于 GPU、CPU 内存与 NVMe SSD 构建分层存储架构，引入专家感知的多 batch 流水化执行机制，并结合执行顺序重排、张量分层放置、异步参数预取以及计算与数据传输重叠执行等关键技术，在资源受限环境下尽可能隐藏数据搬运开销，提高 GPU 利用率与系统整体推理吞吐性能。相关研究有助于进一步分析 MoE 推理过程中 I/O 成为系统瓶颈的根本原因，并为单卡或小规模服务器环境下的大模型部署提供一定参考。
+1.2 研究主要内容
+本文针对混合专家模型推理过程中存在的显存容量不足与参数迁移开销过大的问题，研究并实现了一种面向 MoE 模型的分层参数卸载策略。本文主要研究内容如下：
+（1）研究混合专家模型推理过程中参数访问与存储特点，分析专家参数动态加载所带来的 I/O 开销与系统瓶颈，构建基于 GPU、CPU 内存与 NVMe SSD 的分层存储架构，实现模型参数的动态管理与调度。
+（2）针对 MoE 模型推理过程中专家访问具有稀疏性与动态变化的特点，研究专家参数冷热划分机制，对高频访问专家与低频访问专家进行分类管理，提高热点专家缓存命中率，减少重复参数加载开销。
+（3）研究多批次流水调度机制，通过对不同批次请求进行流水化执行，实现计算过程与数据传输过程的重叠，降低 GPU 在参数加载阶段的空闲等待时间，提高系统整体资源利用率。
+（4）设计异步参数预取机制，根据推理过程中专家访问模式，在专家实际参与计算前提前完成参数加载，从而减少推理阶段的数据传输延迟，提高推理吞吐性能。
+（5）基于混合专家模型推理框架完成系统实现，并在不同批大小、不同卸载配置以及不同存储层次条件下进行实验分析，对系统性能、GPU 利用率与推理吞吐能力进行评估。
+1.3 研究意义
+随着大语言模型参数规模不断扩大，显存资源受限问题已成为制约模型部署与推理性能的重要因素。相比传统稠密模型，混合专家模型虽然能够降低单次推理计算量，但其专家参数规模巨大、访问模式动态变化明显，使得推理阶段的数据迁移问题更加突出。因此，研究面向 MoE 模型的参数卸载与调度机制，对于提升大模型推理效率具有重要意义。
+在理论意义方面，本文围绕 MoE 模型推理阶段的参数管理与调度问题展开研究，对专家参数动态迁移、分层存储管理以及计算与数据传输协同优化等问题进行了分析，为稀疏大模型推理优化研究提供了一定参考。
+在工程应用方面，本文提出的分层参数卸载策略能够有效缓解 GPU 显存容量限制问题，在有限硬件资源条件下支持更大规模 MoE 模型部署，降低模型推理对高端 GPU 显存容量的依赖。同时，通过多批次流水调度与异步参数预取等机制，减少参数迁移带来的额外等待开销，提高 GPU 利用率与系统整体推理吞吐性能。
+此外，相关研究对于大语言模型在科研平台、企业服务以及资源受限环境中的部署具有一定现实意义，可为后续大规模稀疏模型推理系统设计与优化提供参考。
+1.4 本章小结
+本章首先介绍了大语言模型与混合专家模型的发展背景，分析了 MoE 推理过程中存在的显存占用与参数迁移问题。在此基础上，阐述了本文针对混合专家模型推理场景所开展的研究内容与研究意义，提出了基于分层存储架构的参数卸载与调度优化思路，为后续章节关于系统设计、关键技术实现与实验分析的展开奠定了基础。
+
+ 
+第二章 研究现状
+2.1 大语言模型推理系统
+Transformer 生成任务通常可以分为 prefill 和 decode 两个阶段。prefill 阶段处理完整输入序列，矩阵乘法规模较大，GPU 并行能力较容易发挥；decode 阶段则以自回归方式逐步生成 token，需要反复访问历史 key-value cache，并在每一步执行完整层结构。随着 GPT、OPT 等大规模语言模型不断扩大参数规模，推理阶段的批处理组织和缓存管理对系统吞吐产生了更明显的影响[5][7]。在实际服务中，不同请求的输入长度、输出长度和结束时间往往差异较大，若仍采用固定 batch 方式组织推理，容易出现部分请求已经完成而其他请求仍在生成的情况，从而造成 GPU 计算资源浪费。
+针对这一问题，Orca 提出了迭代级调度和选择性批处理思想，将调度粒度从完整请求缩小到生成迭代[15]。在每个 decode step 中，系统动态选择仍处于活跃状态的请求组成 batch，从而提升 GPU 利用率并降低请求间长度差异带来的浪费。这类工作推动了大模型推理服务从静态 batch 走向连续批处理和动态调度。随后，vLLM 进一步从显存管理角度提出 PagedAttention，将 KV cache 管理为类似操作系统分页的非连续块，减少显存碎片并提高 batch 扩展能力[16]。相关工作表明，大模型推理性能不仅取决于算子本身，还高度依赖请求调度和内存管理机制。
+除服务调度外，推理阶段的模型权重加载也逐渐成为重要瓶颈。当模型参数能够完整放入 GPU 显存时，推理主要受计算吞吐和 KV cache 容量影响；但当模型规模超过单卡显存容量时，系统必须将部分权重或缓存放置在 CPU 内存甚至 SSD 中，并在执行过程中动态迁移数据。此时，推理性能往往受到 PCIe 带宽、CPU-GPU 数据传输延迟、磁盘 I/O 和显存缓存策略共同影响。因此，后续研究逐渐从单纯提高 GPU kernel 效率，扩展到跨设备张量放置、异步传输和执行流水线设计。
+2.2 参数卸载与分层存储技术
+参数卸载技术主要面向显存容量不足的部署场景，其核心思想是利用 GPU 显存、CPU 内存和外部存储之间容量与带宽的差异，将暂时不参与计算的张量放置到容量更大但访问速度较慢的层级中，在需要计算之前再加载到 GPU。对于训练任务，ZeRO-Offload 等工作较早研究了将优化器状态和梯度等张量卸载到 CPU 内存的方式，以降低大规模模型训练对 GPU 显存的需求[12]。对于推理任务，参数卸载的目标有所不同：系统需要在不影响正确性的前提下尽可能隐藏权重加载延迟，使 GPU 在计算当前层或当前 batch 的同时并行准备后续计算所需参数。
+FlexGen 是大模型推理卸载方向的代表性工作之一[1]。它面向单 GPU 环境，将模型权重、KV cache 和激活值放置在 GPU、CPU 和磁盘构成的分层存储体系中，并通过搜索策略决定不同张量的放置位置和批处理大小。FlexGen 的目标并非追求最低单请求延迟，而是在资源受限环境下提高整体吞吐量。为此，系统通过较大的 batch size 增大计算粒度，并结合权重量化、KV cache 压缩和异步传输等机制，使数据传输开销与计算过程尽可能重叠。该类方法说明，即使模型参数规模超过 GPU 显存容量，只要能够合理调度张量迁移，仍然可以在单卡环境下完成大模型推理。
+HuggingFace Accelerate 提供了更通用的模型卸载能力。其 device map 机制可以根据设备显存和内存情况，将不同层或模块自动放置到 GPU、CPU 或磁盘中。对于用户而言，这种方法具有较强易用性，可以在较少修改模型代码的情况下运行超出显存容量的模型。然而，通用卸载机制通常以模块或层为单位进行放置，缺少对特定模型结构的细粒度优化。例如，在 Transformer 稠密模型中，层间执行顺序固定，按层卸载与预取相对自然；但在混合专家模型中，专家选择依赖输入 token 和门控结果，单纯按层放置无法充分利用专家稀疏访问特征。
+DeepSpeed-Inference 等系统则更多关注高性能推理服务，在张量并行、流水并行、算子融合、KV cache 管理和连续批处理方面进行了大量优化[2]。这些系统通常假设模型权重主要位于 GPU 或多 GPU 显存中，通过并行化和高效 kernel 提升吞吐与降低延迟。相比之下，面向单卡或显存不足环境的分层卸载系统更关注如何在 GPU 显存不足时运行模型。两类系统目标不同，但都反映出大模型推理已经从单模型前向计算扩展为系统级资源调度问题。
+总体而言，现有参数卸载方法在稠密模型上已经取得较多进展，但其调度假设与 MoE 推理存在差异。稠密模型的每一层权重访问顺序是确定的，系统可以提前知道下一层需要加载哪些参数；而 MoE 模型的专家权重是否需要访问由门控网络动态决定，只有在 gate 计算完成之后才能精确获知当前 token 需要哪些专家。因此，MoE 模型推理中的参数卸载问题不仅涉及参数在异构存储层级中的放置策略，还需要进一步考虑专家参数的动态预取机制、多 batch 间的专家共享与复用，以及专家加载与计算之间的时序协同关系。如何在有限显存条件下有效协调专家预取、数据传输与计算执行，已成为影响 MoE 推理性能的关键问题。
+2.3 混合专家模型结构与推理挑战
+在 MoE 相关研究中，早期工作更多关注如何通过稀疏路由扩展模型容量，以及如何在训练阶段缓解负载不均衡和通信开销。稀疏门控专家网络较早展示了通过条件计算扩大模型容量的可行性[4]；Switch Transformer 进一步通过 top-1 路由简化专家选择过程，降低了大规模稀疏模型训练复杂度[3]。随着 Mixtral 等开源 MoE 大语言模型出现，研究重点逐渐从训练扩展转向推理部署[8]：在显存有限的硬件环境下，系统不仅需要执行门控和专家计算，还需要动态管理大量专家权重。
+与稠密 Transformer 相比，MoE 模型的推理路径具有更强的数据相关性。虽然每个 token 只激活少数专家，但全部专家权重仍然需要被存储和管理。对于 Mixtral-8x7B 一类模型，专家层占据参数规模的主要部分，即使单步活跃专家数量较少，完整专家集合也通常难以全部常驻单卡 GPU 显存[8][9]。在这种情况下，推理系统必须依赖 CPU 内存或 SSD 对专家参数进行卸载，并在实际访问前将其迁移至 GPU。
+其次，专家访问具有动态性。不同输入文本、不同 token、不同层以及不同生成步可能激活不同专家。相比稠密模型固定的层级执行路径，MoE 模型的实际参数访问序列依赖门控输出，难以完全静态规划。这使得传统按层预取策略难以直接适用。如果预取过多专家，会浪费 PCIe 带宽并占用宝贵显存；如果预取不足，则会在专家计算前产生等待，导致 GPU 空闲。
+再次，专家访问存在统计不均衡。部分专家可能在特定数据分布下被频繁选择，而另一些专家很少被访问。这一现象为专家缓存和热点专家预测提供了机会，但也带来新的问题：专家热度会随输入分布、上下文长度和推理阶段变化。prefill 阶段一次处理较长输入序列，专家集合较为丰富；decode 阶段每步生成少量 token，专家选择更受局部上下文影响。固定的离线专家热度表可能在部分阶段有效，但难以在所有输入上保持稳定最优。
+此外，MoE 推理还面临批间重复加载问题。在多 batch 或 micro-batch 推理场景中，不同 batch 可能在同一层访问相同专家。如果系统逐 batch 独立调度专家加载，同一个专家可能被重复从 CPU 或 SSD 加载到 GPU，造成大量冗余 I/O。相反，如果能够在 MoE 层将多个 micro-batch 的路由结果合并，统一统计所需专家集合并共享专家加载，就有机会显著降低重复迁移开销。这一问题在稠密模型中并不存在，因为稠密模型每一层参数本来就是所有 batch 共享的；而在 MoE 模型中，批间专家共享需要显式调度。
+因此，MoE 推理优化的关键已经从单纯减少计算量，转向专家粒度的数据迁移与执行调度。一个高效的 MoE 推理系统需要同时考虑门控计算、专家选择、专家缓存、参数预取、数据传输、专家计算和多 batch 调度之间的关系。尤其在显存受限场景下，系统性能往往受限于专家权重是否及时到达 GPU，而不是 GPU 是否具备足够计算能力。
+2.4 面向 MoE 的专家缓存与卸载研究
+围绕 MoE 推理中的专家卸载问题，近年来已有研究从专家缓存、专家预取、异构协同和量化压缩等角度展开探索。Mixtral-Offloading 是针对 Mixtral 模型的代表性开源实现之一[10]。该方法结合 HQQ 混合量化与专家级 LRU 缓存，将注意力层和专家层采用不同量化策略压缩，并将部分专家权重卸载到 CPU 内存中。在推理过程中，系统根据实际访问的专家动态将其加载到 GPU，并通过缓存机制减少相邻 token 之间的重复专家迁移。该方法说明，针对 Mixtral 这类 MoE 模型进行专家粒度卸载，比通用层级卸载更能利用模型结构特征。
+MoE-Infinity 进一步从 activation-aware 的角度研究专家卸载[13]。其核心思想是通过专家激活追踪、激活感知专家预取和专家缓存机制，降低个人机器或资源受限 GPU 上运行 MoE 模型的专家加载开销。MoE-Infinity 关注专家访问模式与缓存优先级之间的关系，试图在有限 GPU 显存中保留更可能被访问的专家，并提前预取即将使用的专家。与通用卸载系统相比，这类方法不再将 MoE 层看作普通模块，而是将专家作为独立管理对象，从而更适合稀疏激活模型。
+Fiddler 则从 CPU-GPU 协同执行角度研究 MoE 推理优化[11]。该类方法观察到 MoE 专家计算和数据迁移之间存在复杂关系，在某些场景下，将部分专家计算下沉到 CPU 或通过 CPU-GPU 编排减少数据搬运，可能比单纯将所有计算集中到 GPU 更有效。Fiddler 的思路强调异构硬件间的任务分配和执行顺序安排，目标是在显存受限和带宽受限条件下减少 GPU 等待时间。与专家缓存方法相比，CPU-GPU 协同更关注计算位置和数据流组织，而不仅是缓存命中率。
+除上述工作外，专家预测也是 MoE 推理优化中的重要方向。由于 MoE 路由具有一定统计规律，可以根据历史 token、上一层专家选择或离线统计结果预测后续可能使用的专家。若预测准确，系统可以在专家真正被 gate 选中之前提前将其加载到 GPU，从而隐藏部分数据传输延迟。但专家预测也存在风险：预测错误会浪费带宽和显存；预测窗口过短则无法充分重叠传输与计算；预测窗口过长又可能受到上下文变化影响。因此，专家预取的收益取决于预测准确率、专家加载成本、GPU 缓存空间和执行流水线设计。
+量化与压缩同样是 MoE 推理系统的重要组成部分。MoE 模型的专家参数规模较大，对权重进行低比特量化可以直接降低存储占用和传输数据量。对于卸载场景，量化不仅减少 GPU 显存压力，也减少 CPU-GPU 之间的传输时间。Mixtral-Offloading 等工作采用混合量化策略，对不同模块使用不同量化粒度，以在精度和性能之间取得平衡[10]。需要注意的是，量化并不自动带来端到端加速。如果量化格式需要额外反量化或 kernel 支持不足，可能引入新的计算开销。因此，量化效果需要结合实际推理系统和硬件环境进行评估。
+总体来看，面向 MoE 的专家卸载研究已经形成若干方向：第一，专家级缓存，通过保留热点专家减少重复加载；第二，专家预取，通过预测未来访问隐藏传输延迟；第三，混合量化，通过压缩专家权重降低存储和传输成本；第四，异构协同，通过 CPU-GPU 任务划分减少关键路径等待；第五，多 batch 调度，通过合并多个请求的专家需求降低重复 I/O。这些方向相互关联，在实际系统中往往需要组合使用。
+2.5 现有研究不足与本文切入点
+尽管已有研究从多个角度优化大模型和 MoE 模型推理，但在资源受限环境下面向 Mixtral 类模型实现高吞吐推理仍存在若干不足。
+首先，通用卸载系统缺少专家感知能力。Accelerate、FlexGen 等方法能够在 GPU、CPU 和磁盘之间管理模型参数，但其基本调度单位通常是层或张量块[1]。对于稠密模型，这种粒度较为自然；但对于 MoE 模型，真正动态变化的是专家集合。若系统不能根据 gate 输出按专家粒度组织加载，就难以避免冗余传输和关键路径等待。通用卸载方法虽然易用，但无法充分利用 MoE 稀疏激活和专家访问不均衡特征。
+其次，已有专家卸载方法对多 batch 共享调度关注不足。许多 MoE 推理优化以单请求或单 batch 为基本对象，关注某一步中被访问专家的缓存命中与加载效率[10][13]。然而在高吞吐推理场景中，系统通常会同时处理多个 micro-batch。如果不同 micro-batch 在同一 MoE 层访问相同专家，逐 batch 加载会造成重复 I/O。将多个 batch 的专家需求合并，并在该层共享专家加载，可以更直接地降低专家迁移次数。这一机制对于显存不足、专家位于 CPU 或 SSD 的场景尤为重要，也是专家感知多 batch 流水线类方法关注的核心问题[14]。
+再次，专家预取和执行重排仍需要结合实际流水线分析。热点专家预测和专家关系统计可以为预取提供依据，但预取本身会占用带宽和显存。如果预取与当前计算不能充分重叠，或者预测专家与实际使用专家重合度不足，预取收益可能被额外开销抵消。与此同时，当多个专家从 CPU 或 SSD 异步传输到 GPU 时，固定按专家编号或固定热度顺序计算可能不是最优选择。若能够根据传输完成顺序调度专家计算，就可以减少等待已经到达专家以外的空闲时间。但这类机制需要更细粒度的事件管理和执行调度，工程实现复杂度较高。
+此外，多项优化叠加后可能产生资源竞争。较大的 batch size 有利于提高吞吐，但会增加激活和 KV cache 占用；更多热点专家缓存可以减少加载等待，但会挤压非专家权重和缓存空间；量化可以减少传输数据量，但可能引入额外解码或低比特 kernel 开销；异步预取可以隐藏传输延迟，但可能与当前层权重加载争用 PCIe 带宽。因此，MoE 推理系统不能只考察单一优化技术，而需要通过消融实验分析不同机制在同一系统中的叠加效果。
+基于上述不足，本文选择从分层参数卸载和专家粒度调度角度切入，研究显存受限环境下 Mixtral 类 MoE 模型的推理优化。与通用卸载系统相比，本文更关注 MoE 层内部专家参数的动态管理；与单纯专家缓存方法相比，本文进一步考虑多 batch 共享专家加载和计算传输重叠；与仅依赖离线热点统计的方法相比，本文通过实验分析热点专家预取在 prefill 与 decode 阶段的不同表现，并讨论其收益受限原因。本文的实验设计也不是只比较最终吞吐，而是通过 simple pipeline、multi-batch shared、hot expert prefetch、transfer-completion-order、zigzag block schedule 和 quantization 等配置逐步叠加，进行消融实验，分析各个机制对系统性能的实际影响。
+2.6 本章小结
+本章围绕大语言模型推理系统、参数卸载与分层存储、混合专家模型推理挑战以及面向 MoE 的专家缓存与卸载研究进行了综述。现有研究表明，大模型推理优化已经从单纯算子加速发展为系统级资源调度问题；在显存受限环境下，参数卸载和分层存储能够突破单设备容量限制，但通用卸载策略难以充分适应 MoE 模型专家访问动态、稀疏和不均衡的特点。针对 MoE 推理，已有工作提出了专家缓存、专家预取、混合量化和 CPU-GPU 协同等方法，但在多 batch 专家共享、传输完成顺序调度以及多机制叠加效果分析方面仍存在进一步研究空间。基于此，后续章节将围绕本文提出的分层参数卸载与专家调度机制展开系统设计、实现与实验分析。
+
+ 
+第三章 [A17.1]系统设计与实现
+3.1 系统设计目标
+本文面向显存资源受限条件下的混合专家模型推理场景，设计并实现了一种分层参数卸载与专家感知调度系统。系统的主要目标是在单卡 GPU 无法完整容纳 MoE 模型全部参数的情况下，利用 GPU 显存、CPU 内存与 NVMe SSD 组成的异构分层存储体系，对模型权重和专家参数进行动态管理，并通过多批次共享、异步预取、执行顺序重排与量化压缩等机制，降低专家权重迁移造成的等待时间，提高推理吞吐性能。
+本文在系统设计过程中，重点考虑了 MoE 推理中的存储层级差异、专家动态激活以及计算与数据传输之间的协同关系。由于 GPU 显存容量有限，而 CPU 内存与 SSD 具有更大的存储空间，系统根据不同张量的访问频率与带宽需求，将权重、KV Cache 与中间激活分布到不同存储层级中，以平衡容量与访存开销。
+与传统以 Transformer 层为基本调度单位的方法不同，本文进一步将 MoE 层中的专家权重视为独立管理对象，对专家加载、缓存与预取进行细粒度控制。考虑到不同 micro-batch 在同一时刻可能访问相同专家，系统在执行过程中对专家请求进行合并，以减少重复的数据传输与参数加载开销。
+此外，系统尽可能利用 attention、gate 等阶段的计算时间异步执行后续专家预取，从而降低 GPU 在等待专家加载过程中的空闲时间。为便于后续实验分析与性能评估，系统还记录了 prefill 与 decode 阶段的吞吐率、专家加载时间、专家等待时间以及预取命中率等运行指标。
+
+
+
+                                                                          
+ 续表3-1
+感应频率
+（kHz）	感应发生器功率
+(%×80 kW)	工件移动速度
+(mm/min)	感应圈与零件间隙
+(mm)
+250	88	5900	1.65
+250	88	5900	1.65
+
+3.2 系统总体架构	
+本文系统整体由模型执行引擎、分层存储管理器、专家调度器、异步预取模块、量化压缩模块和性能统计模块组成。系统基于 FlexLLMGen 框架实现，并针对 Mixtral 类 MoE 模型推理场景进行了扩展与优化，累计新增与修改 python 代码约 3000 行。模型执行引擎负责执行 Mixtral 类 MoE 模型的前向推理过程，包括 token embedding、attention、gate、expert compute、残差连接和归一化等操作。分层存储管理器负责维护权重在 GPU、CPU 和 SSD 之间的放置状态，并根据执行需求触发权重加载和释放。专家调度器根据 gate 输出统计当前 MoE 层实际需要的专家集合，并在多 micro-batch 场景下合并专家需求。异步预取模块根据热点专家预测、专家相关性表和层间执行顺序提前加载后续可能使用的权重。量化压缩模块用于降低权重存储和传输开销。性能统计模块则记录各阶段耗时和命中率指标。
+系统执行过程可以分为模型初始化、prefill 推理和 decode 推理三个阶段。在模型初始化阶段，系统根据用户指定的参数放置比例，将模型权重划分到 GPU、CPU 和 SSD 等不同层级中。非专家层权重和专家层权重可以采用不同的放置策略。对于显存敏感的实验配置，专家权重通常不会全部常驻 GPU，而是根据实际路由结果动态加载。系统同时初始化 CUDA stream、专家缓存结构、热点专家统计表以及 benchmark 计数器。
+在 prefill 阶段，系统处理完整输入序列。由于输入序列较长，单次矩阵计算规模较大，GPU 计算资源更容易被充分利用。MoE 层在 prefill 阶段通常会覆盖较多专家，专家访问集合相对丰富。系统在该阶段重点关注多 batch 共享专家加载和减少重复 I/O。在 decode 阶段，系统以自回归方式逐步生成 token。每一步只处理新生成位置，计算粒度明显小于 prefill 阶段，因此专家加载延迟更容易暴露在关键路径上。系统在 decode 阶段重点关注热点专家预取、传输完成顺序调度和计算传输重叠。
+从数据流角度看，一个 MoE 层的执行可抽象为 attention block、gate block 和 expert block 三类计算块。attention block 负责完成自注意力计算并更新隐藏状态；gate block 根据隐藏状态计算专家路由结果；expert block 根据 gate 输出加载并执行对应专家计算。传统逐层执行方式通常按照 layer 顺序依次处理每个 batch，而本文系统在 MoE 层内部进一步拆分执行粒度，使多个 micro-batch 的 gate 结果能够被统一收集，并据此调度专家加载和计算。
+3.3 分层参数卸载设计
+系统采用 GPU 显存、CPU 内存和 NVMe SSD 组成的三级存储结构。GPU 显存访问速度最快，但容量有限，主要用于存放当前计算所需的激活值、KV cache、正在执行的专家权重以及部分高频访问参数。CPU 内存容量较大，但与 GPU 之间需要通过 PCIe 传输，访问延迟和传输成本高于 GPU 显存，适合存放暂时不参与计算但后续可能访问的权重。NVMe SSD 容量最大，但 I/O 延迟最高，主要用于存放冷权重或在 CPU 内存不足时作为后备存储。
+在推理开始前，系统根据实验配置中的权重放置比例初始化张量位置。例如，在部分实验中，非专家权重可以主要放置在 SSD 或 CPU 中，而激活值和 KV cache 常驻 GPU。对于专家权重，系统根据 MoE 层的访问特点进行动态加载。由于每个 token 只访问少量专家，若每次加载完整 MoE 层权重，会产生大量无效传输；若完全按需加载，则会在 gate 输出后等待专家权重到达。本文系统通过多 batch 共享和热点专家预取在两者之间取得折中。
+分层存储管理器需要维护每个权重张量的当前位置和可用状态。当某个专家被 gate 选中时，系统首先检查该专家权重是否已经位于 GPU。如果专家已经在 GPU 中，则可以直接进入计算；如果专家位于 CPU 或 SSD，则需要触发加载操作。加载过程中，系统可以使用独立 CUDA stream 或异步拷贝机制，使权重传输与其他计算尽可能重叠。对于从 SSD 读取的权重，系统需要先经过 CPU 内存缓冲，再传输至 GPU 显存，因此其延迟更高，对预取窗口和调度顺序更敏感。
+为了避免显存持续增长，系统还需要在专家计算完成后释放或复用临时权重缓冲区。对于短期内可能被重复访问的专家，系统可以保留其 GPU 副本；对于低频专家，则在计算结束后释放显存，将其保留在 CPU 或 SSD 层级。本文实现中通过实验参数控制权重在不同层级的比例，并在 benchmark 中记录专家加载次数和加载耗时，用于分析不同放置策略对吞吐性能的影响。
+3.4 MoE 层执行流程
+MoE 层的核心执行流程包括 gate 计算、专家选择、专家权重加载、专家计算和输出合并。首先，系统对当前 hidden states 执行 gate 计算，得到每个 token 对各个专家的路由分数。随后，根据 top-k 规则选择实际参与计算的专家，并生成 token 到专家的映射关系。系统根据映射关系统计当前 batch 所需专家集合。若开启多 batch 共享机制，则该统计过程会扩展到多个 micro-batch，即对多个 micro-batch 的专家集合取并集。
+在专家集合确定后，系统检查每个专家权重的存储位置。对于已经位于 GPU 的专家，系统可以立即将其加入可计算队列；对于尚未位于 GPU 的专家，系统触发参数加载。加载完成后，系统按照专家对应的 token 子集执行 expert compute。由于不同专家对应的 token 数量不同，专家计算负载可能不均衡。系统需要将每个专家计算得到的输出按照原始 token 顺序和 gate 权重累加回 hidden states，保证 MoE 层语义与原始模型一致。
+同时，重点关注 missing experts 的问题。missing experts，是指 gate 已经确定需要使用，但在专家计算开始时其权重尚未到达 GPU 的专家。missing experts 的数量和等待时间直接反映专家预取和缓存策略是否有效。如果 missing expert wait 时间较大，说明 GPU 在等待权重传输，系统瓶颈主要来自 I/O；如果 missing expert wait 接近零，则说明专家加载基本被隐藏，系统瓶颈可能转向专家计算或其他模块。
+3.5 多批次共享专家加载
+多批次共享专家加载是本文系统的核心机制之一。在传统 simple pipeline 中，每个 micro-batch 独立执行 MoE 层。当多个 micro-batch 在同一层访问相同专家时，系统可能重复加载同一个专家权重。例如，micro-batch 0 和 micro-batch 1 都需要第 5 个专家，若二者分别执行，则第 5 个专家可能被加载两次。这种方式在专家权重位于 CPU 或 SSD 时会造成明显冗余 I/O。
+本文系统在 MoE 层引入 multi-batch shared 调度机制。具体而言，当多个 micro-batch 到达同一 MoE 层后，系统首先分别执行 gate 计算，得到各自的专家路由结果。随后，系统将多个 micro-batch 的专家集合合并，得到当前层所有 micro-batch 共同需要的专家并集。系统只对并集中的专家执行一次加载，并将加载后的专家权重共享给所有需要该专家的 micro-batch。最后，系统按专家执行计算，并将结果分别写回对应 micro-batch 的 hidden states。
+该机制的收益来自两个方面。第一，它减少了重复专家加载次数。随着 micro-batch 数量增加，不同 batch 访问相同专家的概率也会增加，共享加载可以显著降低 I/O 开销。第二，它提高了专家计算粒度。多个 micro-batch 中属于同一专家的 token 可以合并计算，从而提高矩阵运算规模和 GPU 利用率。当然，该机制也会带来一定调度复杂度，例如需要缓存多个 micro-batch 的 gate 结果，维护 token 到专家的映射关系，并在专家计算完成后将输出拆分回不同 batch。
+3.6 热点专家预测与异步预取
+由于 MoE 专家访问具有统计规律，系统可以根据历史访问信息预测未来可能使用的专家，并提前加载其权重。本文实现了基于专家相关性表的热点专家预取机制。专家相关性表可以通过离线数据集统计得到，用于描述某一层或某一专家被访问后，后续层中哪些专家更可能被访问。在推理过程中，系统根据当前层的路由结果和相关性表，选择若干热点专家作为预取对象。本文仅利用前一层的专家访问结果对当前层专家进行预测，即根据上一层已激活专家与当前层专家之间的统计相关性进行热点专家选择。只选择一层是因为我们并不高度依赖专家预取的准确性，因为足够多的批大小和批处理组中的 micro-batch 数量足够将计算与 I/O 的时间重叠。本文的专家相关性表的预构建的输入数据是从 wikitext-2 数据集[18]随机取样获得的。随后，以 8 的批大小和 512 的序列长度进行推理。推理期间的专家选择被记录并以 JSON 格式制表。
+热点专家预取的目标是在专家真正被 gate 选中之前完成权重加载，从而隐藏部分传输延迟。系统在 attention 或 gate 相关阶段触发后续专家预取，使预取传输与当前计算并行执行。当后续 MoE 层到达时，如果预取专家与实际使用专家重合，则可以减少 missing expert wait；如果预测错误，则会造成额外传输和显存占用。因此，预取效果取决于 precision 和 recall 两类指标。precision 表示预取专家中实际被使用的比例，recall 表示实际使用专家中被提前预取覆盖的比例。
+本文系统在 benchmark 中记录热点专家预取的 predicted experts、used experts、hit experts、precision、recall 和 exact match rate 等指标。prefill 阶段由于输入 token 较多，专家访问统计更充分，热点专家预测通常更容易覆盖部分高频专家；decode 阶段每步 token 数较少，专家访问受局部生成上下文影响更明显，预测覆盖率可能下降。实验结果也表明，热点专家预取并不总是带来端到端吞吐提升，尤其当预取窗口较短或预测覆盖不足时，额外预取开销可能抵消收益。
+为了降低错误预取带来的负面影响，系统需要控制每层预取专家数量。本文通过 hot expert k 控制每次预取的热点专家数。较小的 k 可以减少带宽浪费，但可能 recall 不足；较大的 k 可以覆盖更多潜在专家，但会增加显存占用和传输压力。因此，hot expert k 是系统中的重要调节参数，需要结合 batch size、存储层级和专家访问分布进行实验分析。
+3.7 执行顺序重排与传输完成顺序调度
+在异步加载专家权重时，不同专家的传输完成时间可能不同。若系统按照固定专家编号顺序执行计算，可能出现前序专家尚未加载完成而后序专家已经就绪的情况。此时，如果系统仍然等待前序专家，就会浪费已经完成传输的机会。为减少这种等待，本文系统引入基于传输完成顺序的专家计算调度。
+传输完成顺序调度的基本思想是：当多个 missing experts 被异步加载时，系统不再固定按照 expert id 排序执行，而是根据 CUDA event 或加载完成状态判断哪些专家已经可计算。谁先完成传输，谁就优先进入 expert compute 阶段。这样可以使 GPU 尽快执行已经就绪的专家计算，减少等待尚未完成传输的专家所造成的空闲时间。
+该机制需要保证计算顺序变化不影响模型语义。MoE 层的最终输出是各专家对其负责 token 的结果加权求和。只要每个专家计算结果最终被正确写回对应 token，并按照 gate 权重累加，专家之间的计算顺序并不会改变最终输出。因此，执行顺序重排在语义上是安全的。但在工程实现中，系统需要维护专家加载事件、专家就绪队列、token 索引映射和输出累加缓冲，避免异步执行导致结果写回错误。
+本文将传输完成顺序调度直接集成到专家重排机制中，而不是作为单独选项。这是因为只要系统开启专家预取和重排，按完成顺序执行就是更符合异步传输语义的调度方式。实验中，该机制与热点专家预取、multi-batch shared 和 zigzag block schedule 一起构成预取重排配置，用于分析更复杂调度策略在实际系统中的收益和开销。
+3.8 Zigzag Block Schedule 设计
+传统推理通常采用逐层、逐 batch 的顺序执行方式，即在每个生成步内，按照模型层顺序依次执行各个 micro-batch。该方式实现简单，但 attention、gate、expert 计算与参数传输之间的重叠程度有限，容易在专家权重加载时产生 GPU 空闲。
+为改善这一问题，本文在系统中加入了 zigzag block schedule 选项，将执行过程从简单的 layer-batch 循环扩展为更细粒度的 block-level 调度。系统将每个 Transformer 层拆分为 attention block 和 MoE block，并在相邻 block 之间交替改变 micro-batch 的遍历顺序。例如，第一个 block 按 B_0→B_1→B_2的顺序执行，下一 block 则按 B_2→B_1→B_0的顺序执行，从而形成类似 zigzag 的推进方式。
+在该调度下，系统在执行 attention block 时，可提前异步预取下一 MoE block 所需的 MoE header 和热点专家权重；在执行 MoE block 时，也可尝试预取下一层 attention 权重。对于 MoE block，当开启多 batch 共享专家模式后，系统会先对多个 micro-batch 执行 gate，收集真实路由结果，再将路由到相同专家的 token 聚合计算，以减少专家权重的重复加载。
+对于未被提前预取命中的专家，系统将其标记为 missing experts，并触发按需加载。当前实现中，系统支持根据专家权重传输完成情况调整计算顺序，即优先执行已经加载完成的专家，并在 missing expert 就绪后继续执行其对应计算。需要说明的是，本文实现的 zigzag block schedule 主要体现为 block 级 micro-batch 顺序交替、异步预取以及多 batch 专家共享，并未完全实现更激进的跨多层 wavefront 流水线。
+3.9 权重量化与压缩
+MoE 模型的专家参数规模较大，专家权重加载成本是影响推理吞吐的重要因素。为降低存储和传输开销，本文系统支持权重量化压缩。现有研究表明，专家对量化[17]具有很强的鲁棒性。它们可以在无需额外训练或校准数据的情况下被量化至 3 比特。本文系统采用基于 HQQ（Half-Quadratic Quantization） 的低比特量化方法，对专家权重进行压缩存储。HQQ 属于后训练量化（Post-Training Quantization）方法，通过为权重张量学习缩放因子（scale）与零点（zero-point），将浮点权重映射到低比特整数空间。其量化过程可表示为：
+Q_(z,s) (W)=round(W/s+z)                 （3-1）
+对应的反量化过程为：
+Q_(z,s)^(-1) (W_q)=s⋅(W_q-z)                  （3-2）
+其中，W 表示原始浮点权重，W_q 表示量化后的整数权重，s 为缩放因子，z 为零点。系统在存储与传输阶段使用压缩后的低比特表示，在实际计算前再执行反量化恢复浮点张量。
+由于 MoE 模型中专家参数数量远大于共享 attention 参数，因此专家权重对量化通常具有较高容忍度。通过结合分层卸载与低比特压缩，系统能够进一步降低专家加载阶段的带宽压力，提高异步预取效率，并缓解 I/O 瓶颈对整体推理吞吐的影响。
+开启 compress weight 后，系统以更紧凑的表示存储部分权重，从而减少 CPU 或 SSD 到 GPU 的传输数据量，并降低显存占用。对于参数卸载场景，量化的收益不仅来自显存节省，还来自 I/O 数据量下降。
+量化压缩与专家调度之间存在紧密关系。若专家权重未压缩，则每次加载一个专家都需要传输较大数据量，missing expert wait 容易成为主要瓶颈。若专家权重被压缩，则单次加载时间下降，多 batch shared 和热点预取机制更容易隐藏传输延迟。实验结果中，量化配置相比未量化配置获得了显著吞吐提升，说明在当前硬件和实现条件下，减少专家权重传输量对系统性能影响很大。
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+第四章 [A19.1]系统设计与实现
+4.1 实验环境与模型配置
+本文实验使用 Mixtral-8x7B-v0.1 作为主要评测模型。该模型采用稀疏混合专家结构，每个 MoE 层包含多个并行专家。对于输入到该层的每个 token，gate 网络会计算其在各专家上的路由分数，并选择得分最高的 top-2 个专家参与前向计算。最终输出由这些被选中专家的计算结果按照 gate 权重加权融合得到。相比同等活跃参数规模的稠密模型，Mixtral 具有更大的总参数规模和更复杂的专家访问模式，适合用于评估专家参数卸载与调度机制。
+实验运行于单卡 GPU 环境，详情见表4-1。模型权重存放在本地磁盘路径中，推理时根据实验配置将权重、KV cache 和激活值放置于 GPU 显存、CPU 内存和 NVMe SSD 等不同存储层级。除特别说明外，本文实验中 KV cache 和激活值主要放置在 GPU 显存中，专家权重根据 percent 配置放置于 CPU 内存和 SSD 中。为了模拟显存受限环境，大多数实验不将专家权重常驻 GPU，而是通过按需加载、预取和共享加载完成推理。
+本文使用 WikiText-103[18]作为输入文本来源。WikiText-103 包含来自不同主题的自然语言文本，能够为语言模型推理提供相对多样的输入上下文。在参数扫描实验中，输入序列长度设置为 512，输出序列长度设置为 32；在消融实验和部分 baseline 对比实验中，为了控制实验时间，输入序列长度设置为 64，输出序列长度设置为 8。所有实验均记录模型生成阶段的 benchmark JSON，并由脚本自动提取 prefill total time、decode total time、生成 token 数以及吞吐率。
+本文采用如下吞吐率定义：
+Throughput=N_token/T_gen                 （4-1）
+其中，生成时间 T_gen 定义为 prefill 阶段耗时与 decode 阶段耗时之和，即：
+T_gen=T_prefill+T_decode                  （4-2）
+表4-1 [A20.1]实验硬件环境
+硬件	型号	存储空间
+GPU	NVIDIA RTX 5090	32GB
+CPU	25 vCPU Intel(R) Xeon(R) Platinum 8470Q	90GB
+Disk	SSD	1000GB
+PCIe	5.0 x16	
+Disk Read	1 GB/s	
+4.2 参数扫描实验
+为了评估 batch size 和 micro-batch 数量对吞吐性能的影响，本文首先进行参数扫描实验。实验使用 WikiText-103 随机采样输入，输入序列长度为 512，输出序列长度为 32。批大小分别取 4、8、16，批处理组中的 micro-batch 数量分别取 4、8、12。该组实验默认开启本文系统中的主要优化机制，并记录不同配置下的生成吞吐率。权重放置策略为 GPU 0%、CPU 40%、SSD 60%；KV cache 放置于 GPU；activation 放置于 GPU。
+图4-2 给出了参数扫描实验结果。
+从图中可以看到，在相同批大小下，增加 micro-batch 数量通常能够提高总吞吐率。例如，当批大小为 4 时，micro-batch 数量从 4 增加到 12，吞吐率由 0.54 token/s 提升至 1.58 token/s；当批大小为 8 时，吞吐率由 1.05 token/s 提升至 3.68 token/s。这说明在 MoE 参数卸载场景中，适当增加 micro-batch 数量有助于扩大调度窗口，提高专家共享和计算传输重叠机会。
+在相同 micro-batch 数量下，增加批大小也能显著提高吞吐率。例如，当 相同 micro-batch 数量为 8 时，批大小从 4 增加到 16，吞吐率由 1.09 token/s 提升至 5.85 token/s。其原因在于较大的批大小可以提高矩阵计算粒度，使 GPU 计算资源得到更充分利用，同时多个请求之间更可能共享专家权重加载。
+不过，吞吐率并非随批处理组的总的批大小线性增长。当总的批大小从 128 增加到 192 时，吞吐率仅从 5.85 token/s 提升至 6.22 token/s，而生成时间从 700.55 秒增加到 987.51 秒。这说明继续增大批大小后，系统可能受到专家加载、显存缓冲、调度开销或解码阶段串行依赖等因素限制，边际收益开始下降。因此，在实际部署中需要根据显存容量、输出长度和延迟要求选择合适的批大小参数，而不是单纯追求最大批大小。
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+图4-1 不同批大小和 micro-batch 数量下的吞吐率
+4.3 消融实验
+为了分析不同优化机制的独立贡献，本文在输入长度 64、输出长度 8 的设置下进行了消融实验。该组实验主要固定批大小为 16，并比较 simple pipeline（基础按需加载配置，不开启多批次共享、热点专家预取、专家重排和量化）、multi-batch overlap（开启多 micro-batch 共享专家加载，将多个 micro-batch 的专家需求合并后统一加载）、prefetch reorder（在 multi-batch overlap 基础上开启热点专家预取、专家执行顺序重排、传输完成顺序调度和 zigzag block schedule）、quantized（在 prefetch reorder 基础上进一步开启权重量化压缩）、quant only（仅开启权重量化压缩，不开启多批次共享、热点专家预取和重排）和 multi-batch quant（同时开启多批次共享专家加载和权重量化压缩，但不开启热点专家预取、专家重排和 zigzag block schedule）等配置。表 4-2 给出了消融实验结果。
+表4-2 [A21.1]不同优化配置下的吞吐率对比
+配置	micro-batch 数量	生成吞吐率(token/s)	生成时间(s)
+simple pipeline	1	0.62	206.32
+simple pipeline	4	1.02	503.77
+multi-batch overlap	4	2.39	213.93
+prefetch reorder	4	2.32	220.37
+quant only	4	2.79	45.89
+multi-batch quant	4	10.16	50.39
+full quantized	4	10.19	50.26
+本文将批大小为 16、micro-batch 数量为 1 的 simple pipeline 作为最基础对照。该配置吞吐率为 0.62 token/s。相较于该基础配置，multi-batch overlap 的吞吐率达到 2.39 token/s，约提升 3.86 倍。这说明多 micro-batch 共享专家加载是本文系统中最重要的非量化优化之一。其收益主要来自两个方面：一是减少重复专家权重加载，二是提高同一专家上的计算批量。
+仅开启量化的 quant only 配置吞吐率达到 2.79 token/s，约为基础 simple pipeline 的 4.50 倍。这说明当前实验环境下，专家权重传输量是影响性能的关键因素。量化后，单次专家加载的数据量降低，专家权重从 CPU 或 SSD 到 GPU 的迁移时间减少，因此即使不使用 multi-batch shared，也能获得明显性能提升。
+当 multi-batch shared 与量化结合时，multi-batch quant 配置吞吐率达到 10.16 token/s，约为基础 simple pipeline 的 16.38 倍。full quantized 配置进一步开启热点专家预取、专家重排和 zigzag block schedule，吞吐率为 10.19 token/s，与 multi-batch quant 基本持平。这表明，在当前输入长度和实现条件下，量化与多批次共享已经消除了主要瓶颈，额外的热点预取和重排机制没有带来明显端到端增益。
+值得注意的是，prefetch reorder 在未量化条件下吞吐率为 2.32 token/s，略低于 multi-batch overlap 的 2.39 token/s。这说明热点专家预取和更复杂的调度机制并不必然带来收益。当预取窗口较短、预测覆盖不足或预取传输占用额外带宽时，系统可能因为额外同步和调度开销而出现性能下降。应当考虑采用更大的批大小和 micro-batch 数量来保证更高的热专家预取准确率。
+4.4 热点专家预取准确率分析
+为了进一步分析热点专家预取机制的效果，本文在 WikiText-103 抽样输入上统计了预取专家与实际使用专家之间的匹配情况，并生成精度和召回率热力图。实验分别测试未量化权重和量化权重两种配置，输出结果见图4-2，4-3，4-4，4-5，4-6，4-7。
+在未量化权重配置下，prefill 阶段热点专家预取 precision 为 1.00，recall 为 0.25；decode 阶段 precision 为 0.99，recall 为 0.254。该结果表明，预取器选择的专家大多数确实会被使用，因此 precision 较高；但实际被使用的专家集合中只有约四分之一被提前覆盖，因此 recall 较低。换言之，当前预取策略较保守，错误预取较少，但覆盖范围不足。对于 MoE 推理而言，高 precision 可以避免无效传输，但低 recall 仍会导致较多 missing experts 需要在 gate 之后按需加载。
+在量化权重配置下，prefill 阶段 precision 和 recall 均为 0.242；decode 阶段 precision、recall 和 exact match rate 均达到 1.00。该结果与当前测试输入和量化路径下的专家访问分布有关，说明在该组短输出 decode 实验中，热点专家预测能够完全覆盖实际使用专家。但这一结果不应被泛化为所有输入条件下均能达到完全命中。更合理的解释是：在当前 prompt、batch 和输出长度下，decode 阶段专家访问模式较稳定，离线相关性表与实际访问路径高度一致。
+结合端到端消融实验可以看出，热点专家预取准确率较高并不一定直接转化为吞吐率提升。其原因主要有三点。第一，预取必须足够提前，才能真正隐藏传输时间；如果预取和实际使用之间间隔较短，则仍可能产生等待。第二，预取传输会占用 PCIe 或磁盘带宽，与按需加载和其他权重预取产生竞争。第三，当前实现中的 hot expert compute 尚未完全覆盖 cold expert transfer，因此热点专家预取与冷专家补齐之间的重叠程度有限。因此，本文将热点专家预取结果作为系统优化方向的重要证据，而不是单独将其视为已经充分释放性能的机制。
+
+图4-2 无量化配置下 decode precision 热力图
+ 
+图4-3 无量化配置下 decode recall 热力图
+
+
+图4-4无量化配置下 prefill precision 热力图
+ 
+图4-5量化配置下 decode precision 热力图
+
+
+图4-6量化配置下 decode recall 热力图
+图4-7量化配置下 prefill precision 热力图
+4.5 显存占用与资源利用率分析
+为了观察本文系统在运行过程中的显存使用情况，本文使用 nvidia-smi 对满优化配置进行实时采样，并生成显存变化曲线。实验分别测试批大小为 4、micro-batch 数量为 4 与批大小为 16、micro-batch 数量为 4 两种配置，均开启 multi-batch shared、热点专家预取、专家重排、zigzag block schedule 和权重量化。该组实验的权重放置比例设置为 --percent 0 60 100 0 100 0，即模型权重不常驻 GPU，其中 60% 放置于 CPU 内存，其余权重由 SSD 层级承载；KV cache 与 activation 均放置于 GPU。
+表 4-3 给出了显存监测结果。
+表4-3 显存占用统计
+配置	peak_gpu_memory(MiB)	avg_gpu_memory(MiB)	peak_process_memory(MiB)	avg_gpu_util
+bs4_n4_full	1783	1052.21	1758	5.66%
+bs16_n4_full	2233	1390.15	2208	5.58%
+从表中可以看到，在开启权重量化和参数卸载后，系统峰值显存占用较低。bs4_n4_full 配置峰值显存约为 1.74 GiB，bs16_n4_full 配置峰值显存约为 2.18 GiB。随着批大小从 4 增加到 16，峰值显存有所增加，但仍远低于 32 GiB 显存容量。这说明分层卸载和量化压缩显著降低了常驻 GPU 的权重规模，使模型能够在较小显存占用下完成推理。
+另一方面，GPU 平均利用率仅约为 5% 至 6%，峰值利用率也不高。这说明在当前实现和实验配置下，系统仍然受到 I/O、同步等待、Python 调度开销或小粒度专家计算的限制，GPU 计算资源没有被充分占满。该现象与 MoE 参数卸载场景的特点一致：当专家权重频繁从 CPU 或 SSD 迁移到 GPU 时，GPU 可能在等待数据到达，而不是持续执行大规模矩阵计算。
+
+
+
+
+
+图4-8批处理规模为 bs=4、n=4 时的 GPU 显存与利用率时间曲线
+图4-9批处理规模为 bs=16、n=4 时的 GPU 显存与利用率时间曲线
+4.6 与通用卸载方案的对比
+为了评估本文系统相对于通用模型卸载方案的性能，本文使用 HuggingFace Accelerate 的 device_map offload 作为 baseline。该 baseline 通过自动 device map 将部分模型层放置于 GPU，其余部分放置于 CPU，并在推理过程中完成必要的数据迁移。该方案通用性较强，但并不针对 MoE 专家参数的动态访问特点进行专门调度。
+在相同模型 Mixtral-8x7B-v0.1、输入长度 64、输出长度 8、批大小为 16的配置下，Accelerate baseline 的吞吐率为 0.90 token/s，生成时间为 142.22 秒。对应地，本文系统的 multi-batch overlap 配置在批大小为16、micro-batch 数量为 4时吞吐率为 2.39 token/s，约为 Accelerate baseline 的 2.66 倍；full quantized 配置吞吐率为 10.19 token/s，约为 Accelerate baseline 的 11.32 倍。
+表 4-4 给出了 baseline 对比结果。
+表4-4 与 Accelerate offload baseline 的吞吐率对比
+方法	生成吞吐率	生成时间(s)
+Accelerate offload	0.90	142.22
+multi-batch overlap	2.39	213.93
+full quantized	10.19	50.26
+从结果可以看出，通用 offload 方案能够支持 Mixtral 模型在显存受限环境下完成推理，但其 MoE 专家调度能力有限。Accelerate 的层级卸载主要以模块或层为单位管理参数，而 MoE 推理中的主要动态性发生在专家粒度。本文系统将专家作为独立调度对象，并利用 multi-batch shared 降低重复加载，因此在 MoE 场景下具有更高吞吐率。进一步结合权重量化后，专家权重传输量显著降低，系统吞吐率获得更大提升。
+4.7 结果讨论
+综合上述实验结果，可以得到以下结论。
+第一，多批次共享专家加载是当前系统中最稳定、最直接的优化手段。在未量化条件下，multi-batch overlap 相比基础 simple pipeline 获得约 3.86 倍吞吐提升。这说明 MoE 推理中确实存在跨 batch 专家复用机会，将多个 micro-batch 的专家集合合并后统一加载，可以有效减少重复 I/O。
+第二，权重量化对参数卸载场景具有显著收益。quant only 相比基础 simple pipeline 提升约 4.50 倍，multi-batch quant 相比基础配置提升约 16.38 倍。该结果说明当前系统瓶颈很大程度来自专家权重传输，而不是单纯来自 expert compute。降低权重表示大小后，专家加载成本下降，系统吞吐率显著提高。
+第三，热点专家预取和执行重排在当前实现下收益有限。在未量化条件下，prefetch reorder 的吞吐率略低于 multi-batch overlap；在量化条件下，full quantized 与 multi-batch quant 几乎持平。这说明预取与重排机制虽然在统计上能够命中部分专家，但其端到端收益受到预取窗口、传输带宽竞争、同步等待和当前调度实现完整性的影响。特别是当前实现尚未完全做到 hot expert compute 与 cold expert transfer 的充分重叠，因此预取机制的潜在收益尚未完全释放。
+第四，较大的批大小和 micro-batch 数量可以提升吞吐，但存在边际收益下降。参数扫描实验表明，总批大小从 16 增加到 192 时，吞吐率总体上升，但在较大配置下生成时间也显著增加。实际部署时需要根据吞吐和延迟之间的权衡选择参数。
+第五，专家感知卸载相比通用层级卸载具有明显优势。Accelerate offload baseline 能够运行 Mixtral 模型，但由于缺少 MoE 专家粒度的共享加载和预取机制，吞吐率明显低于本文系统。该结果说明 MoE 推理优化不能只沿用稠密模型的层级卸载思路，而需要围绕专家访问动态性进行专门设计。
+
+
+
+
+
+
+
+
+
+
+
+
+
+第五章 全文总结
+[A22.1]5.1 主要结论
+[A23.1]本文围绕显存资源受限条件下混合专家模型推理中的参数卸载与调度问题展开研究。随着大语言模型参数规模不断增长，单卡 GPU 显存难以完整容纳大规模模型参数。混合专家模型虽然通过稀疏激活机制降低了每个 token 的活跃计算量，但其专家参数总规模较大，并且专家访问模式具有明显动态性，使得推理阶段的参数加载、缓存和调度问题更加复杂。
+针对上述问题，本文设计并实现了一种面向 MoE 模型推理的分层参数卸载系统。系统基于 GPU 显存、CPU 内存和 NVMe SSD 组成的分层存储结构，对模型权重、KV cache 和激活值进行管理，并将 MoE 层中的专家权重作为独立调度对象。相比传统按层卸载方式，本文系统更加关注专家粒度的动态访问特征，能够根据 gate 输出按需加载专家权重，并通过多 micro-batch 共享专家加载减少重复 I/O。
+在系统实现方面，本文完成了 Mixtral-8x7B-v0.1 模型在分层存储环境下的推理适配，实现了 simple pipeline、多批次共享专家加载、热点专家预取、专家执行顺序重排、zigzag block schedule 和权重量化压缩等机制。同时，系统记录 prefill、decode、专家加载、专家计算、missing expert wait、热点专家预取 precision 和 recall 等指标，为后续实验分析提供了较完整的性能观测基础。
+
+5.2 研究展望
+[A24.1]本文工作仍有进一步深入研究的空间，后续可以从以下几个方向展开。
+第一，进一步实现完整的事件驱动 MoE 推理调度。当前 zigzag block schedule 仍属于原型实现，主要在 block 粒度调整 micro-batch 执行顺序，并结合异步预取和专家到达顺序计算。未来可以设计更完整的全局事件驱动调度器，根据 attention、gate、expert compute 和专家传输完成事件动态选择下一步任务，从而更充分地重叠计算与数据传输。
+第二，改进 hot expert compute 与 cold expert transfer 的重叠机制。理想情况下，系统应在 gate 产生真实专家集合后立即异步加载 missing experts，同时计算已经位于 GPU 的 hot experts，并在 cold experts 到达后按传输完成顺序继续执行。未来可以增加 missing experts 的并发加载能力，并根据专家计算时间和传输时间动态调整调度顺序，以进一步降低等待开销。
+第三，研究在线自适应热点专家预测策略。本文在离线专家相关性表的基础上，实现了运行时专家相关性的增量更新机制。系统在推理过程中记录相邻 MoE 层的专家选择结果，并将真实访问关系累加到 runtime expert correlation table 中，使后续热点专家预测能够利用当前推理过程中观察到的专家访问信息。但当前策略仍以累积计数为主，尚未引入滑动窗口、时间衰减和基于命中率的自适应参数调整，因此更完整的在线自适应热点专家预测仍可作为后续研究方向。
+第四，进一步分析量化对模型输出质量的影响。本文主要关注系统吞吐性能，尚未系统评估权重量化对模型精度、困惑度和下游任务表现的影响。未来可以结合不同量化粒度和不同任务数据集，研究性能收益与模型质量之间的权衡关系。
+第五，扩展到多 GPU 和多节点 MoE 推理场景。本文实验主要在单卡环境下完成，而更大规模 MoE 模型通常需要多卡甚至多节点协同部署。未来可以进一步研究专家并行、跨卡专家缓存、通信调度和负载均衡等问题，将本文的专家感知卸载策略扩展到分布式推理系统中。
+第六，探索更自动化的参数放置与调度规划。当前实验仍主要通过手工设置权重放置比例、批大小和 micro-batch 数量。后续可以引入约束感知 planner，根据 GPU 显存容量、CPU 内存容量、SSD 带宽、PCIe 带宽、batch 参数和模型结构自动选择张量放置策略和预取深度，从而提升系统在不同硬件环境下的适应能力。
+
+	
+	
+ 
+参 考 文 献[A25.1]
+[A26.1][1] SHENG Y, ZHENG L, YUAN B, et al. FlexGen: High-throughput generative inference of large language models with a single GPU[C]//Proceedings of the 40th International Conference on Machine Learning. Honolulu: PMLR, 2023: 31094-31116.
+[2] AMINABADI R Y, RAJBHANDARI S, AWAN A A, et al. DeepSpeed-Inference: Enabling efficient inference of transformer models at unprecedented scale[C]//SC22: International Conference for High Performance Computing, Networking, Storage and Analysis. Piscataway: IEEE, 2022: 1-15.
+[3] FEDUS W, ZOPH B, SHAZEER N. Switch transformers: Scaling to trillion parameter models with simple and efficient sparsity[J]. Journal of Machine Learning Research, 2022, 23(120): 1-39.
+[4] SHAZEER N, MIRHOSEINI A, MAZIARZ K, et al. Outrageously large neural networks: The sparsely-gated mixture-of-experts layer[EB/OL]. arXiv:1701.06538, 2017.
+[5] BROWN T, MANN B, RYDER N, et al. Language models are few-shot learners[C]//Advances in Neural Information Processing Systems. Red Hook: Curran Associates Inc., 2020, 33: 1877-1901.
+[6] DEVLIN J, CHANG M W, LEE K, et al. BERT: Pre-training of deep bidirectional transformers for language understanding[EB/OL]. arXiv:1810.04805, 2018.
+[7] ZHANG S, ROLLER S, GOYAL N, et al. OPT: Open pre-trained transformer language models[EB/OL]. arXiv:2205.01068, 2022.
+[8] JIANG A Q, SABLAYROLLES A, ROUX A, et al. Mixtral of experts[EB/OL]. arXiv:2401.04088, 2024.
+[9] DU Z, LI S, WU Y, et al. SiDA: Sparsity-inspired data-aware serving for efficient and scalable large mixture-of-experts models[EB/OL]. arXiv:2310.18859, 2023.
+[10] ELISEEV A, MAZUR D. Fast inference of mixture-of-experts language models with offloading[EB/OL]. arXiv:2312.17238, 2023.
+[11] KAMAHORI K, GU Y, ZHU K, et al. Fiddler: CPU-GPU orchestration for fast inference of mixture-of-experts models[EB/OL]. arXiv:2402.07033, 2024.
+[12] REN J, RAJBHANDARI S, AMINABADI R Y, et al. ZeRO-Offload: Democratizing billion-scale model training[C]//2021 USENIX Annual Technical Conference (USENIX ATC 21). Berkeley: USENIX Association, 2021: 551-564.
+[13] XUE L, FU Y, LU Z, et al. MoE-Infinity: Activation-aware expert offloading for efficient MoE serving[EB/OL]. arXiv:2401.14361, 2024.
+[14] YAO Z, CAO S, XIAO C, et al. Klotski: Efficient mixture-of-expert inference via expert-aware multi-batch pipeline[EB/OL]. arXiv, 2024.
+
+[15] YU G I, JEONG J S, KIM G W, et al. Orca: A distributed serving system for transformer-based generative models[C]//16th USENIX Symposium on Operating Systems Design and Implementation. Carlsbad: USENIX Association, 2022: 521-538.
+[16] KWON W, LI Z, ZHUANG S, et al. Efficient memory management for large language model serving with PagedAttention[C]//Proceedings of the 29th Symposium on Operating Systems Principles. New York: ACM, 2023.
+[17] Young Jin Kim, Raffy Fahim, Hany Hassan Awadalla. Mixture of Quantized Experts (MoQE): Complementary Effect of Low-bit Quantization and Robustness [J]. arXiv preprint arXiv:2310.02410, 2023.
+[18] Merity S, Xiong C, Bradbury J, et al. Pointer Sentinel Mixture Models [EB/OL]. arXiv:1609.07843, 2016.
+
+ 
+符号与标记（附录1）[A27.1]
+[A28.1]
+
+
+ 
+攻读学位期间学术论文和科研成果目录[A29.1]
+
+ 
+致  谢[A30.1]
+
+致谢主要感谢导师和对论文工作有直接贡献和帮助的人士和单位。致谢言语应谦虚诚恳，实事求是。
+
+ 
+NUMERICAL SIMULATION OF HOMOGENEOUS CHARGE COMPRESSION IGNITION COMBUSTION FUELED WITH DIMETHYL ETHER (英文大摘要[A31.1])
+HCCI (Homogenous Charge Compression Ignition) combustion has advantages in terms of efficiency and reduced emission. HCCI combustion can not only ensure both the high economic and dynamic quality of the engine, but also efficiently reduce the NOx and smoke emission. Moreover, one of the remarkable characteristics of HCCI combustion is that the ignition and combustion process are controlled by the chemical kinetics, so the HCCI ignition time can vary significantly with the changes of engine configuration parameters and operating conditions. ……(英文大摘要[A32.1正文)
+
+

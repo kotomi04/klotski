@@ -11,6 +11,8 @@ import argparse
 import csv
 import json
 import os
+import threading
+import time
 from typing import List, Optional, Union
 
 import numpy as np
@@ -49,6 +51,29 @@ from flexllmgen.utils import (
 )
 
 fix_recursive_import()
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+DEFAULT_MIXTRAL_WEIGHT_PATH = os.path.join(REPO_ROOT, "mixtral_weights")
+DEFAULT_MIXTRAL_OFFLOAD_DIR = os.path.join(REPO_ROOT, "mixtral_offload_dir")
+SAFE_MIXTRAL_PERCENT = [0, 0, 100, 0, 100, 0]
+
+
+class _CopyCompletion:
+    def __init__(self, count):
+        self.remaining = count
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        if count == 0:
+            self.done.set()
+
+    def copy_done(self):
+        with self.lock:
+            self.remaining -= 1
+            if self.remaining <= 0:
+                self.done.set()
+
+    def is_set(self):
+        return self.done.is_set()
 
 
 def _pad_token_id(config):
@@ -129,7 +154,9 @@ class MixtralInputEmbed:
     def forward(self, hidden, cache_read_buf, weight_read_buf, attention_mask,
                 cache_write_buf, i, k):
         h = hidden.val
-        if k == self.policy.num_gpu_batches - 1:
+        pop_batch_id = getattr(
+            self, "weight_pop_batch_id", self.policy.num_gpu_batches - 1)
+        if k == pop_batch_id:
             ((w_token, donate_w),) = weight_read_buf.pop()
         else:
             ((w_token, donate_w),) = weight_read_buf.val
@@ -181,7 +208,9 @@ class MixtralOutputEmbed:
     def forward(self, hidden, cache_read_buf, weight_read_buf, attention_mask,
                 cache_write_buf, i, k):
         h = hidden.val
-        if k == self.policy.num_gpu_batches - 1:
+        pop_batch_id = getattr(
+            self, "weight_pop_batch_id", self.policy.num_gpu_batches - 1)
+        if k == pop_batch_id:
             (w_norm, donate_norm), (w_lm_head, donate_lm) = weight_read_buf.pop()
         else:
             (w_norm, _), (w_lm_head, _) = weight_read_buf.val
@@ -225,6 +254,12 @@ class MixtralAttention:
 
     def load_weight(self, weight_home, weight_read_buf, k):
         if k == 0:
+            if hasattr(self, "consume_async_attention"):
+                copied = self.consume_async_attention(
+                    self.current_token_step, self.layer_id)
+                if copied is not None:
+                    weight_read_buf.store(tuple(copied))
+                    return
             w_q, w_k, w_v, w_o, w_norm = weight_home.val
             weight_read_buf.store((
                 w_q.smart_copy(self.weight_load_dst),
@@ -288,7 +323,9 @@ class MixtralAttention:
     def forward(self, hidden, cache_read_buf, weight_read_buf, attention_mask,
                 cache_write_buf, i, k):
         h = hidden.val
-        if k == self.policy.num_gpu_batches - 1:
+        pop_batch_id = getattr(
+            self, "weight_pop_batch_id", self.policy.num_gpu_batches - 1)
+        if k == pop_batch_id:
             ((w_q, dq), (w_k, dk), (w_v, dv), (w_o, do),
              (w_norm, dn)) = weight_read_buf.pop()
         else:
@@ -467,26 +504,173 @@ class MixtralMoE:
     def _launch_missing_experts(self, expert_ids):
         if not expert_ids:
             return {}, {}
-        if not getattr(self, "hot_expert_prefetch", False):
+        if not (getattr(self, "hot_expert_prefetch", False) or
+                getattr(self, "adjust_expert_order", False)):
             return self._load_routed_experts(expert_ids), {}
 
         copied = {}
         events = {}
-        stream = self.expert_prefetch_stream
         for expert_id in sorted(int(x) for x in expert_ids):
-            copied.update(self._load_routed_experts([expert_id], sync=False, stream=stream))
-            event = torch.cuda.Event()
-            event.record(stream)
-            events[expert_id] = event
+            stream = self._missing_expert_prefetch_stream(expert_id)
+            if getattr(self, "adjust_expert_order", False):
+                copied_one, ready = self._launch_missing_expert_for_completion_order(
+                    expert_id, stream)
+                copied.update(copied_one)
+                events[expert_id] = ready
+            else:
+                copied.update(self._load_routed_experts(
+                    [expert_id], sync=False, stream=stream))
+                event = torch.cuda.Event()
+                event.record(stream)
+                events[expert_id] = {"cuda_event": event, "disk_completion": None}
         return copied, events
+
+    def _fetch_missing_experts_sync_all(self, expert_ids):
+        if not expert_ids:
+            return {}, {}
+
+        stream = torch.cuda.Stream()
+        copied = self._load_routed_experts(expert_ids, sync=False, stream=stream)
+        self.env.disk.synchronize()
+        stream.synchronize()
+        return copied, {}
+
+    def _launch_missing_expert_for_completion_order(self, expert_id, stream):
+        weights = self.weight_home.val
+        base = 2 + expert_id * 3
+        expert_weights = weights[base:base + 3]
+        disk_copy_count = sum(
+            int(w.device.device_type == DeviceType.DISK and
+                w.device != self.weight_load_dst)
+            for w in expert_weights)
+        disk_completion = _CopyCompletion(disk_copy_count)
+        copied = []
+        has_stream_copy = False
+
+        for weight in expert_weights:
+            if (weight.device.device_type == DeviceType.DISK and
+                    weight.device != self.weight_load_dst):
+                ret = self.weight_load_dst.allocate(
+                    weight.shape, torch_dtype_to_np_dtype[weight.dtype])
+                weight.device.submit_copy(ret, None, weight, None, disk_completion)
+                copied.append((ret, True))
+            else:
+                ret, donate = self._copy_weight_to_dst(
+                    weight, sync=False, stream=stream)
+                copied.append((ret, donate))
+                has_stream_copy = has_stream_copy or donate
+
+        cuda_event = None
+        if has_stream_copy:
+            cuda_event = torch.cuda.Event()
+            cuda_event.record(stream)
+        return {expert_id: tuple(copied)}, {
+            "cuda_event": cuda_event,
+            "disk_completion": disk_completion,
+        }
+
+    def _expert_ready(self, expert_id, expert_events):
+        ready = expert_events.get(int(expert_id))
+        if ready is None:
+            return True
+        if isinstance(ready, torch.cuda.Event):
+            return ready.query()
+        cuda_event = ready.get("cuda_event")
+        disk_completion = ready.get("disk_completion")
+        if cuda_event is not None and not cuda_event.query():
+            return False
+        if disk_completion is not None and not disk_completion.is_set():
+            return False
+        return True
+
+    def _wait_until_any_expert_ready(self, phase, expert_ids, expert_events):
+        pending = [int(x) for x in expert_ids]
+        timers(f"moe_{phase}_missing_expert_wait").start()
+        while True:
+            ready = [x for x in pending if self._expert_ready(x, expert_events)]
+            if ready:
+                timers(f"moe_{phase}_missing_expert_wait").stop()
+                return ready
+            time.sleep(0.0005)
 
     def _wait_expert_ready(self, phase, expert_id, expert_events):
         event = expert_events.get(int(expert_id))
         if event is None:
             return
         timers(f"moe_{phase}_missing_expert_wait").start()
-        torch.cuda.current_stream().wait_event(event)
+        if isinstance(event, torch.cuda.Event):
+            self.env.disk.synchronize()
+            torch.cuda.current_stream().wait_event(event)
+        else:
+            disk_completion = event.get("disk_completion")
+            while disk_completion is not None and not disk_completion.is_set():
+                time.sleep(0.0005)
+            cuda_event = event.get("cuda_event")
+            if cuda_event is not None:
+                torch.cuda.current_stream().wait_event(cuda_event)
         timers(f"moe_{phase}_missing_expert_wait").stop()
+
+    def _max_inflight_missing_experts(self):
+        return max(1, int(getattr(
+            self, "missing_expert_prefetch_window", 1)))
+
+    def _missing_expert_prefetch_stream(self, expert_id):
+        streams = getattr(self, "missing_expert_prefetch_streams", None)
+        if not streams:
+            return self.expert_prefetch_stream
+        return streams[int(expert_id) % len(streams)]
+
+    def _start_missing_expert_queue(self, phase, pending_missing, routed_experts):
+        pending_missing = [int(x) for x in pending_missing]
+        state = {
+            "pending_missing": pending_missing,
+            "in_flight": [],
+            "expert_events": {},
+        }
+        self._launch_more_missing_experts(phase, state, routed_experts)
+        return state
+
+    def _launch_more_missing_experts(self, phase, state, routed_experts):
+        pending_missing = state["pending_missing"]
+        in_flight = state["in_flight"]
+        expert_events = state["expert_events"]
+        while (pending_missing and
+               len(in_flight) < self._max_inflight_missing_experts()):
+            expert_id = pending_missing.pop(0)
+            timers(f"moe_{phase}_expert_load").start()
+            torch.cuda.empty_cache()
+            copied, events = self._launch_missing_experts([expert_id])
+            routed_experts.update(copied)
+            expert_events.update(events)
+            timers(f"moe_{phase}_expert_load").stop()
+            in_flight.append(expert_id)
+
+    def _drain_missing_expert_queue(
+            self, phase, state, routed_experts, compute_one_expert):
+        in_flight = state["in_flight"]
+        expert_events = state["expert_events"]
+        while in_flight:
+            ready_ids = [
+                x for x in in_flight
+                if self._expert_ready(x, expert_events)
+            ]
+            if not ready_ids:
+                ready_ids = self._wait_until_any_expert_ready(
+                    phase, in_flight, expert_events)
+            for expert_id in ready_ids:
+                if expert_id not in in_flight:
+                    continue
+                compute_one_expert(expert_id)
+                in_flight.remove(expert_id)
+                self._launch_more_missing_experts(
+                    phase, state, routed_experts)
+
+    def _compute_missing_experts_by_completion_order(
+            self, phase, pending_missing, routed_experts, compute_one_expert):
+        state = self._start_missing_expert_queue(
+            phase, pending_missing, routed_experts)
+        self._drain_missing_expert_queue(
+            phase, state, routed_experts, compute_one_expert)
 
     def init_cache_one_gpu_batch(self, cache_home):
         pass
@@ -501,14 +685,16 @@ class MixtralMoE:
                 cache_write_buf, i, k):
         phase = "prefill" if i == 0 else "decode"
         h = hidden.val
-        if k == self.policy.num_gpu_batches - 1:
+        pop_batch_id = getattr(
+            self, "weight_pop_batch_id", self.policy.num_gpu_batches - 1)
+        if k == pop_batch_id:
             copied = weight_read_buf.pop()
         else:
             copied = weight_read_buf.val
 
         w_norm, dn = copied[0]
         w_gate, dg = copied[1]
-        if k != self.policy.num_gpu_batches - 1:
+        if k != pop_batch_id:
             dn = dg = False
 
         residual = h.data
@@ -525,12 +711,24 @@ class MixtralMoE:
 
         expert_ids = sorted(int(x) for x in torch.unique(selected_experts.data).detach().cpu().tolist())
         if getattr(self, "hot_expert_prefetch", False) and self.layer_id > 0:
-            self.record_hot_prefetch_result(phase, routed_experts, expert_ids)
+            self.record_hot_prefetch_result(
+                phase, self.layer_id, routed_experts, expert_ids)
+        unused_prefetched = set(routed_experts) - set(expert_ids)
+        for expert_id in list(unused_prefetched):
+            for tensor, donate in routed_experts[expert_id]:
+                if donate:
+                    tensor.delete()
+            del routed_experts[expert_id]
+        if unused_prefetched:
+            torch.cuda.empty_cache()
         missing_expert_ids = [x for x in expert_ids if x not in routed_experts]
-        timers(f"moe_{phase}_expert_load").start()
-        missing_experts, expert_events = self._launch_missing_experts(missing_expert_ids)
-        routed_experts.update(missing_experts)
-        timers(f"moe_{phase}_expert_load").stop()
+        if getattr(self, "adjust_expert_order", False):
+            expert_events = {}
+        else:
+            timers(f"moe_{phase}_expert_load").start()
+            missing_experts, expert_events = self._fetch_missing_experts_sync_all(missing_expert_ids)
+            routed_experts.update(missing_experts)
+            timers(f"moe_{phase}_expert_load").stop()
         expert_ids = self._order_experts(expert_ids, routed_experts)
 
         flat_hidden = normed.reshape(-1, normed.shape[-1])
@@ -539,11 +737,12 @@ class MixtralMoE:
         out = torch.zeros_like(flat_hidden)
 
         timers(f"moe_{phase}_expert_compute").start(self.sync_compute_stream)
-        for expert_id in expert_ids:
-            self._wait_expert_ready(phase, expert_id, expert_events)
+
+        def compute_one_expert(expert_id):
+            expert_id = int(expert_id)
             mask = flat_experts == expert_id
             if not mask.any():
-                continue
+                return
             token_idx, slot_idx = torch.where(mask)
             expert_in = flat_hidden[token_idx]
             (w1, d1), (w2, d2), (w3, d3) = routed_experts[expert_id]
@@ -558,11 +757,26 @@ class MixtralMoE:
             for tensor, donate in ((w1, d1), (w2, d2), (w3, d3)):
                 if donate:
                     tensor.delete()
-        unused_prefetched = set(routed_experts) - set(expert_ids)
-        for expert_id in unused_prefetched:
-            for tensor, donate in routed_experts[expert_id]:
-                if donate:
-                    tensor.delete()
+
+        if getattr(self, "adjust_expert_order", False):
+            ready_experts = [
+                expert_id for expert_id in expert_ids
+                if expert_id in routed_experts
+            ]
+            pending_missing = [
+                expert_id for expert_id in expert_ids
+                if expert_id not in routed_experts
+            ]
+            missing_state = self._start_missing_expert_queue(
+                phase, pending_missing, routed_experts)
+            for expert_id in ready_experts:
+                compute_one_expert(expert_id)
+            self._drain_missing_expert_queue(
+                phase, missing_state, routed_experts, compute_one_expert)
+        else:
+            for expert_id in expert_ids:
+                self._wait_expert_ready(phase, expert_id, expert_events)
+                compute_one_expert(expert_id)
         timers(f"moe_{phase}_expert_compute").stop(self.sync_compute_stream)
 
         out = out.view_as(normed)
@@ -577,17 +791,20 @@ class MixtralMoE:
             if donate:
                 tensor.delete()
 
-    def forward_multi(self, hiddens, weight_read_buf, i):
+    def begin_multi_gate_block(self, hiddens, weight_read_buf, i, gpu_batch_ids=None):
         phase = "prefill" if i == 0 else "decode"
         copied = weight_read_buf.pop()
         w_norm, dn = copied[0]
         w_gate, dg = copied[1]
 
+        gpu_batch_ids = (
+            list(range(len(hiddens))) if gpu_batch_ids is None
+            else [int(x) for x in gpu_batch_ids])
         states = []
         all_expert_ids = set()
-        routed_experts = self._prefetch_hot_experts(i, range(len(hiddens)))
+        routed_experts = self._prefetch_hot_experts(i, gpu_batch_ids)
         timers(f"moe_{phase}_gate").start(self.sync)
-        for hidden in hiddens:
+        for hidden, gpu_batch_id in zip(hiddens, gpu_batch_ids):
             h = hidden.val
             residual = h.data
             normed = self.compute._rms_norm(h.data, w_norm.data, self.config.rms_norm_eps)
@@ -596,7 +813,7 @@ class MixtralMoE:
                 normed_tensor, w_gate, self.config.num_experts_per_tok, [False])
             if getattr(self, "collect_expert_trace", False):
                 self.record_expert_selection(
-                    i, self.layer_id, len(states),
+                    i, self.layer_id, gpu_batch_id,
                     selected_experts.data.detach().cpu().numpy())
             expert_ids = torch.unique(selected_experts.data).detach().cpu().tolist()
             all_expert_ids.update(int(x) for x in expert_ids)
@@ -614,17 +831,46 @@ class MixtralMoE:
 
         expert_ids = sorted(all_expert_ids)
         if getattr(self, "hot_expert_prefetch", False) and self.layer_id > 0:
-            self.record_hot_prefetch_result(phase, routed_experts, expert_ids)
+            self.record_hot_prefetch_result(
+                phase, self.layer_id, routed_experts, expert_ids)
+        unused_prefetched = set(routed_experts) - set(expert_ids)
+        for expert_id in list(unused_prefetched):
+            for tensor, donate in routed_experts[expert_id]:
+                if donate:
+                    tensor.delete()
+            del routed_experts[expert_id]
+        if unused_prefetched:
+            torch.cuda.empty_cache()
+        return {
+            "phase": phase,
+            "states": states,
+            "expert_ids": expert_ids,
+            "routed_experts": routed_experts,
+            "header": (w_norm, dn, w_gate, dg),
+        }
+
+    def finish_multi_expert_block(self, gate_ctx):
+        phase = gate_ctx["phase"]
+        states = gate_ctx["states"]
+        expert_ids = gate_ctx["expert_ids"]
+        routed_experts = gate_ctx["routed_experts"]
+        w_norm, dn, w_gate, dg = gate_ctx["header"]
+
         missing_expert_ids = [x for x in expert_ids if x not in routed_experts]
-        timers(f"moe_{phase}_expert_load").start()
-        missing_experts, expert_events = self._launch_missing_experts(missing_expert_ids)
-        routed_experts.update(missing_experts)
-        timers(f"moe_{phase}_expert_load").stop()
+        if getattr(self, "adjust_expert_order", False):
+            expert_events = {}
+        else:
+            timers(f"moe_{phase}_expert_load").start()
+            missing_experts, expert_events = self._fetch_missing_experts_sync_all(missing_expert_ids)
+            routed_experts.update(missing_experts)
+            timers(f"moe_{phase}_expert_load").stop()
         expert_ids = self._order_experts(expert_ids, routed_experts)
 
         timers(f"moe_{phase}_expert_compute").start(self.sync_compute_stream)
-        for expert_id in expert_ids:
-            self._wait_expert_ready(phase, expert_id, expert_events)
+        computed_experts = set()
+
+        def compute_one_expert(expert_id):
+            expert_id = int(expert_id)
             (w1, _), (w2, _), (w3, _) = routed_experts[expert_id]
             for state in states:
                 flat_hidden = state["normed"].reshape(-1, state["normed"].shape[-1])
@@ -648,11 +894,27 @@ class MixtralMoE:
             for tensor, donate in routed_experts[expert_id]:
                 if donate:
                     tensor.delete()
-        unused_prefetched = set(routed_experts) - set(expert_ids)
-        for expert_id in unused_prefetched:
-            for tensor, donate in routed_experts[expert_id]:
-                if donate:
-                    tensor.delete()
+            computed_experts.add(expert_id)
+
+        if getattr(self, "adjust_expert_order", False):
+            ready_experts = [
+                expert_id for expert_id in expert_ids
+                if expert_id in routed_experts
+            ]
+            pending_missing = [
+                expert_id for expert_id in expert_ids
+                if expert_id not in routed_experts
+            ]
+            missing_state = self._start_missing_expert_queue(
+                phase, pending_missing, routed_experts)
+            for expert_id in ready_experts:
+                compute_one_expert(expert_id)
+            self._drain_missing_expert_queue(
+                phase, missing_state, routed_experts, compute_one_expert)
+        else:
+            for expert_id in expert_ids:
+                self._wait_expert_ready(phase, expert_id, expert_events)
+                compute_one_expert(expert_id)
         timers(f"moe_{phase}_expert_compute").stop(self.sync_compute_stream)
 
         for state in states:
@@ -667,6 +929,11 @@ class MixtralMoE:
         for tensor, donate in ((w_norm, dn), (w_gate, dg)):
             if donate:
                 tensor.delete()
+
+    def forward_multi(self, hiddens, weight_read_buf, i):
+        gate_ctx = self.begin_multi_gate_block(
+            hiddens, weight_read_buf, i, range(len(hiddens)))
+        self.finish_multi_expert_block(gate_ctx)
 
     def sync(self):
         self.env.disk.synchronize()
@@ -722,12 +989,23 @@ class MixtralLM:
         self.expert_correlation_input = None
         self.runtime_expert_correlation = None
         self.hot_prefetch_stats = self._new_hot_prefetch_stats()
+        self.hot_prefetch_layer_stats = self._new_hot_prefetch_layer_stats()
         self.adjust_expert_order = False
+        self.zigzag_block_schedule = False
         self.async_hot_expert_buf = {}
         self.async_moe_header_buf = {}
+        self.async_attention_buf = {}
+        self.async_hot_expert_leak_count = 0
+        self.zigzag_attention_prefetch_min_free_bytes = 2 * 1024**3
+        self.zigzag_attention_prefetch_skipped = 0
         self.compute_stream = torch.cuda.current_stream()
         self.expert_prefetch_stream = torch.cuda.Stream()
         self.non_expert_prefetch_stream = torch.cuda.Stream()
+        self.missing_expert_prefetch_window = 4
+        self.missing_expert_prefetch_streams = [
+            torch.cuda.Stream()
+            for _ in range(self.missing_expert_prefetch_window)
+        ]
         self.init_all_weights()
 
     @staticmethod
@@ -747,6 +1025,22 @@ class MixtralLM:
                 "hit_experts": 0,
                 "exact_matches": 0,
             },
+        }
+
+    def _new_hot_prefetch_layer_stats(self):
+        return {
+            phase: {
+                layer_id: {
+                    expert_id: {
+                        "predicted": 0,
+                        "used": 0,
+                        "hit": 0,
+                    }
+                    for expert_id in range(self.config.num_local_experts)
+                }
+                for layer_id in range(self.config.num_hidden_layers)
+            }
+            for phase in ("prefill", "decode")
         }
 
     def _init_expert_correlation_trace(self, enabled, output_path, csv_path):
@@ -800,10 +1094,16 @@ class MixtralLM:
                 layer.adjust_expert_order = self.adjust_expert_order
                 layer.expert_prefetch_stream = self.expert_prefetch_stream
                 layer.non_expert_prefetch_stream = self.non_expert_prefetch_stream
+                layer.missing_expert_prefetch_window = (
+                    self.missing_expert_prefetch_window)
+                layer.missing_expert_prefetch_streams = (
+                    self.missing_expert_prefetch_streams)
                 layer.compute_stream = self.compute_stream
                 layer.launch_async_hot_experts = self.launch_async_hot_experts
                 layer.consume_async_hot_experts = self.consume_async_hot_experts
                 layer.consume_async_moe_header = self.consume_async_moe_header
+            elif isinstance(layer, MixtralAttention):
+                layer.consume_async_attention = self.consume_async_attention
 
     @staticmethod
     def _async_hot_key(token_step, layer_id, gpu_batch_ids):
@@ -811,6 +1111,10 @@ class MixtralLM:
 
     @staticmethod
     def _async_header_key(token_step, layer_id):
+        return (token_step, layer_id)
+
+    @staticmethod
+    def _async_attention_key(token_step, layer_id):
         return (token_step, layer_id)
 
     def launch_attention_moe_prefetch(self, token_step, layer_id, gpu_batch_ids):
@@ -848,6 +1152,72 @@ class MixtralLM:
         timers(f"moe_{phase}_gate_prefetch_wait").stop()
         return copied
 
+    def _copy_weight_to_device(self, weight, dst, sync=True, stream=None):
+        if weight.device == dst:
+            return weight, False
+
+        if (weight.device.device_type == DeviceType.CPU and
+                dst.device_type == DeviceType.CUDA):
+            ret = dst.allocate(
+                weight.shape, torch_dtype_to_np_dtype[weight.dtype])
+            copy_stream = stream or torch.cuda.current_stream()
+            with torch.cuda.stream(copy_stream):
+                src = weight.data
+                if not src.is_pinned():
+                    src = src.pin_memory()
+                ret.data.copy_(src, non_blocking=True)
+            if sync and stream is not None:
+                torch.cuda.current_stream().wait_stream(stream)
+            return ret, True
+
+        ret, donate = weight.smart_copy(dst)
+        if sync and stream is not None:
+            torch.cuda.current_stream().wait_stream(stream)
+        return ret, donate
+
+    def launch_async_attention(self, token_step, layer_id):
+        if not self.hot_expert_prefetch:
+            return
+        key = self._async_attention_key(token_step, layer_id)
+        if key in self.async_attention_buf:
+            return
+
+        attention_layer_idx = 1 + layer_id * 2
+        attention_layer = self.layers[attention_layer_idx]
+        weights = self.weight_home[attention_layer_idx].val
+        phase = "prefill" if token_step == 0 else "decode"
+        timers(f"attention_{phase}_weight_prefetch").start()
+        self.async_attention_buf[key] = (
+            self._copy_weight_to_device(
+                weights[0], attention_layer.weight_load_dst, sync=False,
+                stream=self.non_expert_prefetch_stream),
+            self._copy_weight_to_device(
+                weights[1], attention_layer.weight_load_dst, sync=False,
+                stream=self.non_expert_prefetch_stream),
+            self._copy_weight_to_device(
+                weights[2], attention_layer.weight_load_dst, sync=False,
+                stream=self.non_expert_prefetch_stream),
+            self._copy_weight_to_device(
+                weights[3], attention_layer.weight_load_dst, sync=False,
+                stream=self.non_expert_prefetch_stream),
+            self._copy_weight_to_device(
+                weights[4], self.env.gpu, sync=False,
+                stream=self.non_expert_prefetch_stream),
+        )
+        timers(f"attention_{phase}_weight_prefetch").stop()
+
+    def consume_async_attention(self, token_step, layer_id):
+        key = self._async_attention_key(token_step, layer_id)
+        copied = self.async_attention_buf.pop(key, None)
+        if copied is None:
+            return None
+        phase = "prefill" if token_step == 0 else "decode"
+        timers(f"attention_{phase}_weight_prefetch_wait").start()
+        self.env.disk.synchronize()
+        torch.cuda.current_stream().wait_stream(self.non_expert_prefetch_stream)
+        timers(f"attention_{phase}_weight_prefetch_wait").stop()
+        return copied
+
     def launch_async_hot_experts(self, token_step, layer_id, gpu_batch_ids):
         if not self.hot_expert_prefetch:
             return
@@ -877,7 +1247,7 @@ class MixtralLM:
         timers(f"moe_{phase}_hot_expert_prefetch_wait").stop()
         return copied
 
-    def record_hot_prefetch_result(self, phase, predicted, used):
+    def record_hot_prefetch_result(self, phase, layer_id, predicted, used):
         if not self.hot_expert_prefetch:
             return
         predicted = set(int(x) for x in predicted)
@@ -890,6 +1260,14 @@ class MixtralLM:
         stats["hit_experts"] += len(hits)
         if predicted == used:
             stats["exact_matches"] += 1
+
+        layer_stats = self.hot_prefetch_layer_stats[phase][int(layer_id)]
+        for expert_id in predicted:
+            layer_stats[expert_id]["predicted"] += 1
+        for expert_id in used:
+            layer_stats[expert_id]["used"] += 1
+        for expert_id in hits:
+            layer_stats[expert_id]["hit"] += 1
 
     def record_expert_selection(self, token_step, layer_id, gpu_batch_id, selected):
         if not (self.collect_expert_correlation or self.hot_expert_prefetch):
@@ -1156,13 +1534,20 @@ class MixtralLM:
         self.set_task(task)
         self.expert_selection_trace = {}
         self.hot_prefetch_stats = self._new_hot_prefetch_stats()
+        self.hot_prefetch_layer_stats = self._new_hot_prefetch_layer_stats()
         self.async_hot_expert_buf = {}
         self.async_moe_header_buf = {}
+        self.async_attention_buf = {}
+        self.async_hot_expert_leak_count = 0
+        self.zigzag_attention_prefetch_skipped = 0
         for j in range(self.num_layers):
             for k in range(self.num_gpu_batches):
                 self.init_cache(j, k)
 
-        self.generation_loop_normal()
+        if self.zigzag_block_schedule:
+            self.generation_loop_zigzag_block_schedule()
+        else:
+            self.generation_loop_normal()
 
         for j in range(self.num_layers):
             for k in range(self.num_gpu_batches):
@@ -1186,6 +1571,10 @@ class MixtralLM:
                 self.current_token_step = i
                 is_moe = isinstance(self.layers[j], MixtralMoE)
                 is_attention = isinstance(self.layers[j], MixtralAttention)
+                next_attention_prefetch = (
+                    is_moe and self.hot_expert_prefetch and
+                    j + 1 < self.num_layers and
+                    isinstance(self.layers[j + 1], MixtralAttention))
                 if is_moe:
                     timers(f"moe_{phase}_layer_e2e").start()
                 for k in range(self.num_gpu_batches):
@@ -1206,6 +1595,9 @@ class MixtralLM:
                 if is_moe and self.policy.overlap and self.num_gpu_batches > 1:
                     for k in range(self.num_gpu_batches):
                         self.load_hidden(i, j, k)
+                    if next_attention_prefetch:
+                        self.launch_async_attention(
+                            i, self.layers[j + 1].layer_id)
                     self.layers[j].forward_multi(
                         [self.hidden[i][j][k] for k in range(self.num_gpu_batches)],
                         self.weight_read_buf[j],
@@ -1219,6 +1611,9 @@ class MixtralLM:
                         self.load_cache(i, j, k)
                         sync_func()
                         self.load_hidden(i, j, k)
+                        if next_attention_prefetch and k == 0:
+                            self.launch_async_attention(
+                                i, self.layers[j + 1].layer_id)
                         self.compute_layer(i, j, k)
                         self.store_hidden(i, j, k)
                         self.store_cache(i, j, k)
@@ -1227,6 +1622,160 @@ class MixtralLM:
                     timers(f"moe_{phase}_layer_e2e").stop()
             timers("generate").stop()
             timers(f"{phase}_total").stop()
+        self._clear_unconsumed_async_hot_experts()
+
+    def _clear_unconsumed_async_hot_experts(self):
+        leaked = 0
+        for copied in self.async_hot_expert_buf.values():
+            for tensors in copied.values():
+                for tensor, donate in tensors:
+                    if donate:
+                        tensor.delete()
+                leaked += 1
+        if leaked:
+            self.async_hot_expert_leak_count += leaked
+            self.async_hot_expert_buf = {}
+            torch.cuda.empty_cache()
+
+    def _zigzag_batch_order(self, block_id):
+        order = list(range(self.num_gpu_batches))
+        if block_id % 2 == 1:
+            order.reverse()
+        return order
+
+    def _can_launch_zigzag_attention_prefetch(self):
+        if not torch.cuda.is_available():
+            return False
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes < self.zigzag_attention_prefetch_min_free_bytes:
+            self.zigzag_attention_prefetch_skipped += 1
+            return False
+        return True
+
+    def _run_non_moe_layer_block(self, i, j, batch_order):
+        self.layers[j].weight_pop_batch_id = batch_order[-1]
+        for k in range(self.num_gpu_batches):
+            self.load_weight(j, k)
+        self.sync()
+        for k in batch_order:
+            self.load_cache(i, j, k)
+            self.sync()
+            self.load_hidden(i, j, k)
+            self.compute_layer(i, j, k)
+            self.store_hidden(i, j, k)
+            self.store_cache(i, j, k)
+            self.sync()
+        if hasattr(self.layers[j], "weight_pop_batch_id"):
+            delattr(self.layers[j], "weight_pop_batch_id")
+
+    def _run_attention_block_for_zigzag(self, i, j, batch_order):
+        self.layers[j].weight_pop_batch_id = batch_order[-1]
+        for k in range(self.num_gpu_batches):
+            self.load_weight(j, k)
+        self.sync()
+        next_is_moe = (
+            self.hot_expert_prefetch and j + 1 < self.num_layers and
+            isinstance(self.layers[j + 1], MixtralMoE))
+        if next_is_moe:
+            self.launch_attention_moe_prefetch(
+                i, self.layers[j + 1].layer_id, batch_order)
+        sync_func = self.sync_compute_stream if next_is_moe else self.sync
+        for k in batch_order:
+            self.load_cache(i, j, k)
+            sync_func()
+            self.load_hidden(i, j, k)
+            self.compute_layer(i, j, k)
+            self.store_hidden(i, j, k)
+            self.store_cache(i, j, k)
+            sync_func()
+        if hasattr(self.layers[j], "weight_pop_batch_id"):
+            delattr(self.layers[j], "weight_pop_batch_id")
+
+    def _run_moe_block_for_zigzag(self, i, j, batch_order):
+        phase = "prefill" if i == 0 else "decode"
+        timers(f"moe_{phase}_layer_e2e").start()
+        self.layers[j].weight_pop_batch_id = batch_order[-1]
+        for k in range(self.num_gpu_batches):
+            self.load_weight(j, k)
+        if self.hot_expert_prefetch:
+            self.sync_compute_stream()
+        else:
+            self.sync()
+
+        next_attention_prefetch = (
+            self.hot_expert_prefetch and j + 1 < self.num_layers and
+            isinstance(self.layers[j + 1], MixtralAttention) and
+            self._can_launch_zigzag_attention_prefetch())
+
+        if self.policy.overlap and self.num_gpu_batches > 1:
+            for k in batch_order:
+                self.load_hidden(i, j, k)
+            if next_attention_prefetch:
+                self.launch_async_attention(i, self.layers[j + 1].layer_id)
+            gate_ctx = self.layers[j].begin_multi_gate_block(
+                [self.hidden[i][j][k] for k in batch_order],
+                self.weight_read_buf[j],
+                i,
+                batch_order,
+            )
+            self.layers[j].finish_multi_expert_block(gate_ctx)
+            for k in batch_order:
+                self.store_hidden(i, j, k)
+            self.sync()
+        else:
+            for idx, k in enumerate(batch_order):
+                self.load_hidden(i, j, k)
+                self.compute_layer(i, j, k)
+                self.store_hidden(i, j, k)
+                self.sync()
+        if hasattr(self.layers[j], "weight_pop_batch_id"):
+            delattr(self.layers[j], "weight_pop_batch_id")
+        timers(f"moe_{phase}_layer_e2e").stop()
+
+    def generation_loop_zigzag_block_schedule(self):
+        for i in range(self.execute_gen_len):
+            self.current_token_step = i
+            phase = "prefill" if i == 0 else "decode"
+            timers(f"{phase}_total").start()
+            timers("generate").start()
+            timers(f"{phase}_zigzag_block_schedule").start()
+            for k in range(self.num_gpu_batches):
+                self.update_attention_mask(i, k)
+
+            # Input embedding is a standalone block before transformer blocks.
+            self.current_token_step = i
+            self._run_non_moe_layer_block(
+                i, 0, self._zigzag_batch_order(0))
+
+            block_id = 0
+            j = 1
+            while j < self.num_layers - 1:
+                self.current_token_step = i
+                batch_order = self._zigzag_batch_order(block_id)
+                if isinstance(self.layers[j], MixtralAttention):
+                    self._run_attention_block_for_zigzag(i, j, batch_order)
+                    j += 1
+                    if j < self.num_layers - 1 and isinstance(self.layers[j], MixtralMoE):
+                        self._run_moe_block_for_zigzag(i, j, batch_order)
+                        j += 1
+                    block_id += 1
+                elif isinstance(self.layers[j], MixtralMoE):
+                    self._run_moe_block_for_zigzag(i, j, batch_order)
+                    j += 1
+                    block_id += 1
+                else:
+                    self._run_non_moe_layer_block(i, j, batch_order)
+                    j += 1
+
+            # Output projection is a standalone block after transformer blocks.
+            self.current_token_step = i
+            self._run_non_moe_layer_block(
+                i, self.num_layers - 1,
+                self._zigzag_batch_order(block_id))
+            timers(f"{phase}_zigzag_block_schedule").stop()
+            timers("generate").stop()
+            timers(f"{phase}_total").stop()
+        self._clear_unconsumed_async_hot_experts()
 
 
 def _read_prompt_file(path):
@@ -1310,6 +1859,12 @@ def run_mixtral(args):
         args.hot_expert_k,
     )
     model.adjust_expert_order = args.adjust_expert_order
+    model.missing_expert_prefetch_window = args.missing_expert_prefetch_window
+    model.missing_expert_prefetch_streams = [
+        torch.cuda.Stream()
+        for _ in range(model.missing_expert_prefetch_window)
+    ]
+    model.zigzag_block_schedule = args.zigzag_block_schedule
     output_ids = model.generate(
         inputs,
         max_new_tokens=args.gen_len,
@@ -1326,7 +1881,10 @@ def run_mixtral(args):
     if args.print_benchmark_json:
         print("BENCHMARK_JSON " + json.dumps(
             build_benchmark_stats(
-                args, config, multi_batch_shared_experts, model.hot_prefetch_stats),
+                args, config, multi_batch_shared_experts,
+                model.hot_prefetch_stats, model.hot_prefetch_layer_stats,
+                model.async_hot_expert_leak_count,
+                model.zigzag_attention_prefetch_skipped),
             sort_keys=True))
     env.close_copy_threads()
 
@@ -1340,7 +1898,9 @@ def _timer_count(name):
 
 
 def build_benchmark_stats(
-        args, config, multi_batch_shared_experts=None, hot_prefetch_stats=None):
+        args, config, multi_batch_shared_experts=None, hot_prefetch_stats=None,
+        hot_prefetch_layer_stats=None, async_hot_expert_leak_count=0,
+        zigzag_attention_prefetch_skipped=0):
     if multi_batch_shared_experts is None:
         multi_batch_shared_experts = args.multi_batch_shared_experts
     batch = args.gpu_batch_size * args.num_gpu_batches
@@ -1357,6 +1917,9 @@ def build_benchmark_stats(
         "model": args.model,
         "path": args.path,
         "method": (
+            "zigzag_block_schedule"
+            if args.zigzag_block_schedule
+            else
             "klotski_adjust_order"
             if args.adjust_expert_order
             else "hot_expert_prefetch"
@@ -1385,11 +1948,16 @@ def build_benchmark_stats(
         "compress_cache": args.compress_cache,
         "pin_weight": args.pin_weight,
         "multi_batch_shared_experts": multi_batch_shared_experts,
+        "zigzag_block_schedule": args.zigzag_block_schedule,
         "hot_expert_prefetch": args.hot_expert_prefetch,
         "adjust_expert_order": args.adjust_expert_order,
-        "cuda_stream_count": 3,
+        "transfer_completion_order": args.adjust_expert_order,
+        "async_hot_expert_leak_count": async_hot_expert_leak_count,
+        "zigzag_attention_prefetch_skipped": zigzag_attention_prefetch_skipped,
+        "cuda_stream_count": 3 + max(1, args.missing_expert_prefetch_window),
         "expert_prefetch_cuda_stream": args.hot_expert_prefetch,
-        "non_expert_prefetch_cuda_stream": False,
+        "non_expert_prefetch_cuda_stream": args.hot_expert_prefetch,
+        "missing_expert_prefetch_window": args.missing_expert_prefetch_window,
         "hot_expert_k": args.hot_expert_k or config.num_experts_per_tok,
         "expert_correlation_input": args.expert_correlation_input,
         "prefill_model_tokens": prefill_model_tokens,
@@ -1426,6 +1994,15 @@ def build_benchmark_stats(
         gate_wait = f"moe_{phase}_gate_prefetch_wait"
         stats[f"{gate_wait}_s"] = _timer_sum(gate_wait)
         stats[f"{gate_wait}_calls"] = _timer_count(gate_wait)
+        attention_prefetch = f"attention_{phase}_weight_prefetch"
+        stats[f"{attention_prefetch}_s"] = _timer_sum(attention_prefetch)
+        stats[f"{attention_prefetch}_calls"] = _timer_count(attention_prefetch)
+        attention_wait = f"attention_{phase}_weight_prefetch_wait"
+        stats[f"{attention_wait}_s"] = _timer_sum(attention_wait)
+        stats[f"{attention_wait}_calls"] = _timer_count(attention_wait)
+        zigzag_timer = f"{phase}_zigzag_block_schedule"
+        stats[f"{zigzag_timer}_s"] = _timer_sum(zigzag_timer)
+        stats[f"{zigzag_timer}_calls"] = _timer_count(zigzag_timer)
         missing_wait = f"moe_{phase}_missing_expert_wait"
         stats[f"{missing_wait}_s"] = _timer_sum(missing_wait)
         stats[f"{missing_wait}_calls"] = _timer_count(missing_wait)
@@ -1446,13 +2023,36 @@ def build_benchmark_stats(
             hits / used if used > 0 else 0.0)
         stats[f"moe_{phase}_hot_prefetch_exact_match_rate"] = (
             exact / calls if calls > 0 else 0.0)
+
+    if hot_prefetch_layer_stats:
+        stats["hot_prefetch_layer_expert_stats"] = {}
+        for phase, phase_stats in hot_prefetch_layer_stats.items():
+            stats["hot_prefetch_layer_expert_stats"][phase] = {}
+            for layer_id, layer_stats in phase_stats.items():
+                layer_payload = {}
+                for expert_id, expert_stats in layer_stats.items():
+                    predicted = expert_stats["predicted"]
+                    used = expert_stats["used"]
+                    hit = expert_stats["hit"]
+                    if predicted == 0 and used == 0:
+                        continue
+                    layer_payload[str(expert_id)] = {
+                        "predicted": predicted,
+                        "used": used,
+                        "hit": hit,
+                        "precision": hit / predicted if predicted > 0 else 0.0,
+                        "recall": hit / used if used > 0 else 0.0,
+                    }
+                if layer_payload:
+                    stats["hot_prefetch_layer_expert_stats"][phase][
+                        str(layer_id)] = layer_payload
     return stats
 
 
 def add_parser_arguments(parser):
     parser.add_argument("--model", type=str, default="mistralai/Mixtral-8x7B-v0.1")
-    parser.add_argument("--path", type=str, default="~/mixtral_weights")
-    parser.add_argument("--offload-dir", type=str, default="~/mixtral_offload_dir")
+    parser.add_argument("--path", type=str, default=DEFAULT_MIXTRAL_WEIGHT_PATH)
+    parser.add_argument("--offload-dir", type=str, default=DEFAULT_MIXTRAL_OFFLOAD_DIR)
     parser.add_argument("--prompt-len", type=int, default=128)
     parser.add_argument("--gen-len", type=int, default=32)
     parser.add_argument("--prompt", type=str, default="Paris is the capital city of")
@@ -1461,8 +2061,8 @@ def add_parser_arguments(parser):
     parser.add_argument("--gpu-batch-size", type=int, default=1)
     parser.add_argument("--num-gpu-batches", type=int, default=1)
     parser.add_argument("--percent", nargs="+", type=int,
-        default=[100, 0, 100, 0, 100, 0])
-    parser.add_argument("--pin-weight", type=str2bool, nargs="?", const=True, default=True)
+        default=SAFE_MIXTRAL_PERCENT)
+    parser.add_argument("--pin-weight", type=str2bool, nargs="?", const=True, default=False)
     parser.add_argument("--multi-batch-shared-experts", type=str2bool,
         nargs="?", const=True, default=False)
     parser.add_argument("--compress-weight", action="store_true")
@@ -1477,6 +2077,8 @@ def add_parser_arguments(parser):
     parser.add_argument("--expert-correlation-input", type=str)
     parser.add_argument("--hot-expert-k", type=int)
     parser.add_argument("--adjust-expert-order", action="store_true")
+    parser.add_argument("--missing-expert-prefetch-window", type=int, default=4)
+    parser.add_argument("--zigzag-block-schedule", action="store_true")
 
 
 if __name__ == "__main__":

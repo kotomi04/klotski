@@ -1159,18 +1159,25 @@ def copy_worker_func(queue, cuda_id):
                 queue.task_done()
                 return
 
-            dst, dst_indices, src, src_indices = item
+            completion = None
+            if len(item) == 5:
+                dst, dst_indices, src, src_indices, completion = item
+            else:
+                dst, dst_indices, src, src_indices = item
             src_data = map_to_torch_tensor(src, src_indices)
             dst_data = map_to_torch_tensor(dst, dst_indices)
 
             if (src.device.device_type == DeviceType.CUDA or
                 dst.device.device_type == DeviceType.CUDA):
-                # Use a pinned cpu buffer as a relay
+                # Use a pinned cpu buffer as a relay.
                 size = np.prod(src_data.shape)
                 tmp_cpu_buf = cpu_buf[:size].view(src_data.shape)
                 tmp_cpu_buf.copy_(src_data)
                 dst_data.copy_(tmp_cpu_buf)
+                copy_stream.synchronize()
             else:
                 dst_data.copy_(src_data)
 
+            if completion is not None:
+                completion.copy_done()
             queue.task_done()

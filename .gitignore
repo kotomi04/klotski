@@ -33,3 +33,14 @@ flexllmgen/apps/data_wrangle/core
 
 # tmp scripts
 today_job.sh
+
+# Mixtral weights
+mixtral_weights/
+
+# Offload cache
+mixtral_offload_dir/
+
+# Experiment results
+*.csv
+*.jsonl
+*.png

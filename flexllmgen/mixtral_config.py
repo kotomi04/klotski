@@ -221,6 +221,9 @@ def get_mixtral_config(name, **kwargs):
 global torch_linear_init_backup
 global torch_layer_norm_init_backup
 
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+DEFAULT_MIXTRAL_WEIGHT_PATH = os.path.join(REPO_ROOT, "mixtral_weights")
+
 
 def disable_torch_init():
     """
@@ -377,7 +380,7 @@ def download_mixtral_weights(model_name, path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=str)
-    parser.add_argument("--path", type=str, default="~/mixtral_weights")
+    parser.add_argument("--path", type=str, default=DEFAULT_MIXTRAL_WEIGHT_PATH)
     args = parser.parse_args()
 
     download_mixtral_weights(args.model, args.path)
