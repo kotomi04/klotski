@@ -1,214 +1,273 @@
-# FlexLLMGen: High-throughput Generative Inference of Large Language Models with a Single GPU [[paper](https://arxiv.org/abs/2303.06865)]
+# Klotski Reproduction on FlexLLMGen
 
-FlexLLMGen is a high-throughput generation engine for running large language models with limited GPU memory. FlexLLMGen allows **high-throughput** generation by IO-efficient offloading, compression, and **large effective batch sizes**.
+This repository is a reproduction-oriented implementation of Klotski-style
+expert-aware offloading for Mixtral MoE inference. It is built on top of
+FlexLLMGen and extends it with Mixtral execution, expert-level loading,
+multi-batch expert sharing, hot expert prefetching, expert execution reordering,
+zigzag block scheduling, and quantized weight transfer.
 
-## Motivation
+The main implementation is in `flexllmgen/mixtral_new.py`.
 
-In recent years, large language models (LLMs) have shown great performance across a 
-wide range of tasks. Increasingly, LLMs have been applied not only to interactive 
-applications (such as chat), but also to many "back-of-house" tasks.
-These tasks include benchmarking, information extraction, data wrangling, and form processing.
+## Environment
 
-One key characteristic of these applications is that they are **throughput-oriented**: they require
-running LLM inferences over millions of tokens in batches, e.g., all the private documents in a company's
-corpus, or all the tasks in the [HELM](https://crfm.stanford.edu/helm/latest/) benchmark.
-These workloads are less sensitive to latency - the user starts up a job and lets it run overnight -
-but increasing throughput is critical for reducing costs.
-Throughput is a measure of tokens processed per second over the job's entire runtime (which can be hours).
-Throughput-oriented workloads provide opportunities to trade off latency for higher throughput, which
-makes it easier to take advantage of low-cost commodity GPUs. 
+Install the Python package in editable mode:
 
-The goal of FlexLLMGen is to create a high-throughput system to enable new and exciting applications of 
-foundation models to throughput-oriented tasks on low-cost hardware, such as a single commodity GPU
-instead of expensive systems.
-
-Check out the [examples](#examples) of what you can run on a single commodity GPU with FlexLLMGen, including benchmarking and data wrangling.
-
-❌ **Limitation**. As an offloading-based system running on weak GPUs, FlexLLMGen also has its limitations.
-FlexLLMGen can be significantly slower than the case when you have enough powerful GPUs to hold the whole model, especially for small-batch cases.
-FlexLLMGen is mostly optimized for throughput-oriented batch processing settings (e.g., classifying or extracting information from many documents in batches), on single GPUs.
-
-----------
-
-This project was made possible thanks to a collaboration with
-
-<a href="https://cs.stanford.edu/"><img src="https://identity.stanford.edu/wp-content/uploads/sites/3/2020/06/wordmark-nospace-red.png" height="20"></a> &nbsp;&nbsp;&nbsp;
-<a href="https://sky.cs.berkeley.edu/"><img src="https://upload.wikimedia.org/wikipedia/commons/thumb/8/82/University_of_California%2C_Berkeley_logo.svg/1280px-University_of_California%2C_Berkeley_logo.svg.png" height="22"></a> &nbsp;&nbsp;&nbsp;
-<a href="https://www.andrew.cmu.edu/user/beidic/"><img src="https://upload.wikimedia.org/wikipedia/commons/9/9b/Carnegie_Mellon_wordmark.svg" height="20"></a> &nbsp;&nbsp;&nbsp;
-<a href="https://www.together.xyz/"><img src="https://images.squarespace-cdn.com/content/v1/6358bea282189a0adf57fe16/eef09191-631f-40d9-9bfd-f875b25bcf0b/together-logo-black-transparent2.png" height="20"></a> &nbsp;&nbsp;&nbsp;
-<a href="https://research.yandex.com/"><img src="https://storage.yandexcloud.net/yandex-research/assets/yandex_research.png" height="20"></a> &nbsp;&nbsp;&nbsp;
-<a href="https://ds3lab.inf.ethz.ch/"><img src="https://user-images.githubusercontent.com/1608867/220273382-c09669b3-42fd-47c2-b88c-7ed55cb43820.png" height="20"></a>
-
-----------
-
-## Content
-- [Installation](#installation)
-- [Usage and Examples](#usage-and-examples)
-  - [Get Started with a Single GPU](#get-started-with-a-single-gpu)
-  - [Run HELM Benchmark with FlexLLMGen](#run-helm-benchmark-with-flexllmgen)
-  - [Run Data Wrangling Tasks with FlexLLMGen](#run-data-wrangling-tasks-with-flexllmgen)
-  - [Scaling to Distributed GPUs](#scaling-to-distributed-gpus)
-  - [API Example](#api-example)
-  - [Frequently Asked Questions](#frequently-asked-questions)
-- [Performance Results](#performance-results)
-- [How It Works](#how-it-works)
-- [Roadmap](#roadmap)
-
-## Installation
-Requirements:  
- - PyTorch >= 1.12 [(Help)](https://pytorch.org/get-started/locally/)
-
-### Method 1: With pip
-```
-pip install flexllmgen
-```
-
-### Method 2: From source
-```
-git clone https://github.com/FMInference/FlexLLMGen.git
-cd FlexLLMGen
+```powershell
 pip install -e .
 ```
 
-## Usage and Examples
+Install runtime dependencies according to your CUDA/PyTorch environment. The
+project expects PyTorch and Hugging Face Transformers to be available.
 
-### Get Started with a Single GPU
+## Run Mixtral-8x7B
 
-#### OPT-1.3B
-To get started, you can try a small model like OPT-1.3B first. It fits into a single GPU so no offloading is required.
-FlexLLMGen will automatically download weights from Hugging Face.
-```
-python3 -m flexllmgen.flex_opt --model facebook/opt-1.3b
-```
+The default model is `mistralai/Mixtral-8x7B-v0.1`. Weights are stored under
+`mixtral_weights` by default and temporary offloaded tensors are stored under
+`mixtral_offload_dir`.
 
-You should see some text generated by OPT-1.3B and the benchmark results.
+### Basic Routed-Expert Offload
 
-#### OPT-30B
-To run large models like OPT-30B, you will need to use CPU offloading. You can try commands below.
-The `--percent` argument specifies the offloading strategy for parameters, attention cache and hidden states separately.
-The exact meaning of this argument can be found [here](https://github.com/FMInference/FlexLLMGen/blob/9d092d848f106cd9eaf305c12ef3590f7bcb0277/flexllmgen/flex_opt.py#L1271-L1279).
-```
-python3 -m flexllmgen.flex_opt --model facebook/opt-30b --percent 0 100 100 0 100 0
-```
-
-#### OPT-175B
-To run OPT-175B, you need to download the weights from [metaseq](https://github.com/facebookresearch/metaseq/tree/main/projects/OPT) and convert the weights into Alpa [format](https://alpa.ai/tutorials/opt_serving.html#convert-opt-175b-weights-into-alpa-formats).
-You can then try to offloading all weights to disk by
-```
-python3 -m flexllmgen.flex_opt --model facebook/opt-175b --percent 0 0 100 0 100 0 --offload-dir YOUR_SSD_FOLDER
+```powershell
+python -m flexllmgen.mixtral_new `
+  --model mistralai/Mixtral-8x7B-v0.1 `
+  --path .\mixtral_weights `
+  --offload-dir .\mixtral_offload_dir `
+  --percent 0 0 100 0 100 0 `
+  --gpu-batch-size 1 `
+  --num-gpu-batches 1 `
+  --prompt-len 128 `
+  --gen-len 32
 ```
 
-### Run HELM Benchmark with FlexLLMGen
-FlexLLMGen can be integrated into [HELM](https://crfm.stanford.edu/helm), a language model benchmark framework, as its execution backend.
-You can use the commands below to run a Massive Multitask Language Understanding (MMLU) [scenario](https://crfm.stanford.edu/helm/latest/?group=mmlu) with a single T4 (16GB) GPU and 200GB of DRAM.
-```
-pip install crfm-helm
-python3 -m flexllmgen.apps.helm_run --description mmlu:model=text,subject=abstract_algebra,data_augmentation=canonical --pad-to-seq-len 512 --model facebook/opt-30b --percent 20 80 0 100 0 100 --gpu-batch-size 48 --num-gpu-batches 3 --max-eval-instance 100
-```
-Note that only a subset of HELM scenarios is tested. See more tested scenarios [here](flexllmgen/apps/helm_passed_30b.sh).
+`--percent` follows the FlexLLMGen convention:
 
-### Run Data Wrangling Tasks with FlexLLMGen
-You can run the examples in this paper, ['Can Foundation Models Wrangle Your Data?'](https://arxiv.org/abs/2205.09911), by following the instructions [here](flexllmgen/apps/data_wrangle).
-
-### Scaling to Distributed GPUs
-If you have multiple machines with GPUs, FlexLLMGen can combine offloading with pipeline parallelism to allow scaling.
-For example, if you have 2 GPUs but the aggregated GPU memory is less than the model size, you still need offloading. FlexLLMGen allow you to do pipeline parallelism with these 2 GPUs to accelerate the generation.
-But to have scaled performance, you should have GPUs on distributed machines.
-See examples [here](https://github.com/FMInference/FlexLLMGen/tree/main/benchmark/flexllmgen#distributed-gpus).
-
-### API Example
-We demonstrate the usage of FlexLLMGen API in [completion.py](flexllmgen/apps/completion.py).
-This example shows how to run generation for two sentences.
-To get the best throughput out of FlexLLMGen, you typically need to batch more sentences.
-
-#### Generation API
-FlexLLMGen has a generation API following the style of Hugging Face's transformers.
-```python
-output_ids = model.generate(
-	input_ids,
-	do_sample=True,
-	temperature=0.7,
-	max_new_tokens=32,
-	stop=stop)
+```text
+weight_gpu weight_cpu cache_gpu cache_cpu activation_gpu activation_cpu
 ```
 
-#### Example Commands
-You can use the example commands below.
-If you do not have enough GPU/CPU memory, see the [Handle Out-Of-Memory](#handle-out-of-memory) section.
+The disk percentage is inferred as `100 - gpu - cpu` for each tensor type.
 
+### Klotski-Style Full Configuration
+
+```powershell
+python -m flexllmgen.mixtral_new `
+  --model mistralai/Mixtral-8x7B-v0.1 `
+  --path .\mixtral_weights `
+  --offload-dir .\mixtral_offload_dir `
+  --percent 0 60 100 0 100 0 `
+  --gpu-batch-size 4 `
+  --num-gpu-batches 4 `
+  --prompt-len 64 `
+  --gen-len 8 `
+  --multi-batch-shared-experts true `
+  --hot-expert-prefetch `
+  --expert-correlation-input expert_corr_mixtral8x7b_wikitext2.json `
+  --hot-expert-k 2 `
+  --adjust-expert-order `
+  --zigzag-block-schedule `
+  --compress-weight `
+  --print-benchmark-json
 ```
-# Complete with OPT-6.7B. You need at least 15GB of GPU memory.
-python3 -m flexllmgen.apps.completion --model facebook/opt-6.7b
+
+If the expert correlation table is not available, first collect one:
+
+```powershell
+python -m flexllmgen.mixtral_new `
+  --model mistralai/Mixtral-8x7B-v0.1 `
+  --path .\mixtral_weights `
+  --offload-dir .\mixtral_offload_dir `
+  --percent 0 60 100 0 100 0 `
+  --gpu-batch-size 4 `
+  --num-gpu-batches 2 `
+  --prompt-len 512 `
+  --gen-len 8 `
+  --collect-expert-correlation `
+  --expert-correlation-output expert_corr_mixtral8x7b_wikitext2.json `
+  --expert-correlation-csv expert_corr_mixtral8x7b_wikitext2.csv
 ```
 
-```
-# Complete with OPT-30B. You need about 90GB of CPU memory.
-python3 -m flexllmgen.apps.completion --model facebook/opt-30b --percent 0 100 100 0 100 0
-```
+## Command-line Arguments
 
-```
-# Complete with instruction-tuned OPT-IML-MAX-30B. You need about 90GB of CPU memory.
-python3 -m flexllmgen.apps.completion --model facebook/opt-iml-max-30b --percent 0 100 100 0 100 0
+The main entry point is:
+
+```powershell
+python -m flexllmgen.mixtral_new [arguments]
 ```
 
-### Frequently Asked Questions
+### Model and Storage
 
-#### How to set the offloading strategy and `--percent`?
-We will release an automatic policy optimizer later, but now you have to manually try a few strategies.
-The idea of high-throughput generation is to offload parameters and attention cache as much as possible to the CPU and disk if necessary.
-You can see the reference strategies in our benchmark [here](https://github.com/FMInference/FlexLLMGen/blob/9d092d848f106cd9eaf305c12ef3590f7bcb0277/benchmark/flexllmgen/bench_suite.py#L39-L79).
-To avoid out-of-memory, you can tune the `--percent` to offload more tensors to the CPU and disk.
+- `--model`: Hugging Face model name. The default is
+  `mistralai/Mixtral-8x7B-v0.1`.
+- `--path`: local directory used to store converted Mixtral weights. The default
+  is `mixtral_weights`. The code expects a converted numpy-style weight
+  directory under this path.
+- `--offload-dir`: directory used for disk offloading. Put this on a fast SSD or
+  NVMe device when possible.
+- `--percent`: tensor placement policy inherited from FlexLLMGen. It takes six
+  integers:
 
+```text
+weight_gpu weight_cpu cache_gpu cache_cpu activation_gpu activation_cpu
+```
 
-#### How to handle out-of-memory?
-If you do not have enough GPU/CPU memory, here are a few things you can try.
-They save more memory but run slower.
+For each tensor type, the remaining percentage is placed on disk. For example:
 
-- Do not pin weights by adding `--pin-weight 0`. This can reduce the weight memory usage on CPU by around 20% or more.
-- Enable weight compression by adding `--compress-weight`. This can reduce the weight memory usage by around 70%.
-- Offload all weights to disk by using `--percent 0 0 100 0 100 0`. This requires very little CPU and GPU memory.
+```text
+0 60 100 0 100 0
+```
 
-## Performance Results
-### Generation Throughput (token/s)
-The corresponding effective batch sizes and lowest offloading devices are in parentheses. Please see [here](benchmark/batch_size_table.md) for more details.
-| System | OPT-6.7B | OPT-30B | OPT-175B |
-| ------ | -------- | ------- | -------- |
-| Hugging Face Accelerate  | 25.12 (2 on GPU)  | 0.62 (8 on CPU) | 0.01 (2 on disk) |
-| DeepSpeed ZeRO-Inference | 9.28 (16 on CPU)  | 0.60 (4 on CPU) | 0.01 (1 on disk) |
-| Petals                 | 8.25 (2 on GPU) | 2.84 (2 on GPU) | 0.08 (2 on GPU) |
-| FlexLLMGen                  | 25.26 (2 on GPU) | 7.32 (144 on CPU) | 0.69 (256 on disk) |
-| FlexLLMGen with Compression | **29.12** (72 on GPU) | **8.38** (512 on CPU) | **1.12** (144 on CPU) |
+means weights are `0%` GPU, `60%` CPU, `40%` disk; KV cache is `100%` GPU; and
+activations are `100%` GPU. The safe default is `0 0 100 0 100 0`, which keeps
+weights on disk and keeps cache/activations on GPU.
 
-- Hardware: an NVIDIA T4 (16GB) instance on GCP with 208GB of DRAM and 1.5TB of SSD.  
-- Workload: input sequence length = 512, output sequence length = 32. The batch size is tuned to **a large value** that maximizes the generation throughput for each system.
-- Metric: generation throughput (token/s) = number of the generated tokens / (time for processing prompts + time for generation).  
+- `--pin-weight`: whether to use pinned CPU memory for weights. Pinned memory can
+  improve CPU-to-GPU transfer speed, but increases CPU memory pressure.
 
-How to [reproduce](benchmark/flexllmgen).
+### Input and Generation
 
-### Latency-Throughput Trade-Off
-The figure below shows the latency and throughput trade-off of three offloading-based systems on OPT-175B (left) and OPT-30B (right).
-FlexLLMGen achieves a new Pareto-optimal frontier with significantly higher maximum throughput for both models.
-Other systems cannot further increase throughput due to out-of-memory.
-"FlexLLMGen(c)" is FlexLLMGen with compression.
+- `--prompt`: prompt text used for generation. The default is
+  `Paris is the capital city of`.
+- `--prompt-file`: file containing prompt text. If set, this is used instead of
+  `--prompt`.
+- `--prompt-len`: fixed input length used by the benchmark input builder.
+  Prompts are padded or truncated to this length.
+- `--gen-len`: number of new tokens to generate.
+- `--cut-gen-len`: optional measured generation length. This is useful when
+  allocating a longer output buffer but measuring only part of the generation.
+- `--do-sample`: enable sampling instead of greedy decoding.
+- `--temperature`: sampling temperature used when `--do-sample` is enabled.
 
-<img src="https://github.com/FMInference/FlexLLMGen/blob/main/docs/throughput_vs_latency.jpg" alt="image" width="500"></img>
+### Batch and Pipeline Shape
 
-## How It Works
-FlexLLMGen can be flexibly configured under various hardware resource constraints by aggregating memory and computation from the GPU, CPU, and disk. Through a linear programming optimizer, it searches for the best pattern to store and access the tensors, including weights, activations, and attention key/value (KV) cache. FlexLLMGen further compresses both weights and KV cache to 4 bits with negligible accuracy loss.
+- `--gpu-batch-size`: number of prompts in one micro-batch.
+- `--num-gpu-batches`: number of micro-batches. The total batch size is:
 
-One key idea of FlexLLMGen is to play the latency-throughput trade-off. Achieving low latency is inherently challenging for offloading methods,
-but the I/O efficiency of offloading can be greatly boosted for throughput-oriented scenarios (see the figure above).
-FlexLLMGen utilizes a block schedule to reuse weight and overlap I/O with computation, as shown in figure (b) below, while other baseline systems use an inefficient row-by-row schedule, as shown in figure (a) below.
+```text
+gpu_batch_size * num_gpu_batches
+```
 
-<img src="https://github.com/FMInference/FlexLLMGen/raw/main/docs/block_schedule.jpg" alt="image" width="500"></img>
+Larger `--num-gpu-batches` gives the scheduler more chances to share experts
+across micro-batches, but it also increases total work and memory pressure.
 
-More technical details see our [paper](https://arxiv.org/abs/2303.06865).
+- `--multi-batch-shared-experts`: enables the main Klotski-style multi-batch
+  optimization. When enabled, the MoE layer first computes gate results for all
+  micro-batches, merges their required expert IDs, loads each required expert
+  once, and then computes all matching tokens.
 
-## Roadmap
-We plan to work on the following features.
+### Quantization
 
-- [ ] Optimize the performance for multiple GPUs on the same machine
-- [ ] Support more models (BLOOM, CodeGen, GLM)
-- [X] Release the cost model and policy optimizer
-- [ ] Macbook Support (M1 and M2)
-- [ ] AMD Support
+- `--compress-weight`: enables 4-bit HQQ-style weight compression. This reduces
+  expert weight transfer volume and is usually important for offloading
+  throughput.
+- `--compress-cache`: enables 4-bit KV cache compression. This can reduce cache
+  memory usage, but may add extra compression/decompression overhead.
+
+### Hot Expert Prefetch
+
+- `--hot-expert-prefetch`: enables hot expert prediction and prefetching. The
+  scheduler predicts likely experts for the next MoE layer and starts loading
+  them before the gate result is known.
+- `--expert-correlation-input`: JSON file containing an offline expert
+  correlation table. This is used by `--hot-expert-prefetch`.
+- `--hot-expert-k`: number of predicted hot experts to prefetch per MoE layer.
+  If unset, it defaults to the model's `num_experts_per_tok`, which is `2` for
+  Mixtral.
+- `--collect-expert-correlation`: records expert selections during inference and
+  builds an expert correlation table.
+- `--expert-correlation-output`: JSON output path for the collected correlation
+  table.
+- `--expert-correlation-csv`: optional CSV output path for the collected
+  correlation table.
+
+### Expert Reordering and Missing Expert Loading
+
+- `--adjust-expert-order`: enables hot-first and transfer-completion-order expert
+  execution. Already prefetched experts are computed first, and missing experts
+  can be computed when their transfer finishes instead of strictly by expert ID.
+- `--missing-expert-prefetch-window`: maximum number of missing experts loaded
+  concurrently. The default is `4`. Larger values may improve overlap, but can
+  also increase bandwidth contention and temporary memory usage.
+- `--zigzag-block-schedule`: enables the current zigzag block scheduling
+  prototype. It alternates micro-batch order at block granularity and combines
+  this with asynchronous prefetching.
+
+### Output and Measurement
+
+- `--print-benchmark-json`: prints a JSON benchmark summary after generation.
+  The summary includes throughput, tensor placement, enabled optimizations, MoE
+  gate time, expert load time, expert compute time, missing expert wait time,
+  prefetch wait time, and hot prefetch precision/recall.
+
+## Implemented Klotski Mechanisms
+
+This repository implements the following Klotski-related components:
+
+- Mixtral MoE inference adapted to FlexLLMGen's GPU/CPU/disk hierarchy.
+- Expert-level routed loading: after the router selects top-k experts, only the
+  required experts are loaded.
+- Multi micro-batch shared expert loading with
+  `--multi-batch-shared-experts true`.
+- Hot expert prediction and prefetching with `--hot-expert-prefetch`.
+- Offline expert correlation table collection and runtime correlation updates.
+- Missing expert asynchronous loading with a configurable prefetch window.
+- Expert execution order adjustment based on hot experts and transfer completion
+  order with `--adjust-expert-order`.
+- Zigzag block schedule prototype with `--zigzag-block-schedule`.
+- 4-bit HQQ-style weight compression with `--compress-weight`.
+- KV cache compression support with `--compress-cache`.
+- Benchmark statistics for prefill/decode throughput, MoE gate time, expert load
+  time, expert compute time, missing expert wait time, and hot prefetch
+  precision/recall.
+
+## Useful Benchmark Scripts
+
+Run the bs16/n4 ablation:
+
+```powershell
+python scripts\run_mixtral_bs16_n4_ablation.py
+```
+
+Run a WikiText-103 sweep:
+
+```powershell
+python scripts\run_mixtral_wikitext103_sweep.py `
+  --hot-expert-prefetch `
+  --adjust-expert-order `
+  --zigzag-block-schedule `
+  --compress-weight
+```
+
+Run the Hugging Face Accelerate offload baseline:
+
+```powershell
+python scripts\run_accelerate_mixtral_baseline.py
+```
+
+## Current Gaps Compared with the Full Klotski Paper
+
+This is not yet a complete reproduction of the full Klotski system. The main
+missing or partial pieces are:
+
+- No full global event-driven MoE scheduler.
+- Zigzag block scheduling is a prototype rather than a full cross-layer
+  wavefront pipeline.
+- Hot expert compute does not fully hide cold expert transfer in all cases.
+- Tensor placement is manually controlled by `--percent`; there is no automatic
+  constraint-sensitive planner.
+- Runtime hot expert adaptation uses cumulative counts only, without sliding
+  windows, decay, or feedback-based parameter tuning.
+- Multi-GPU and multi-node expert scheduling are not implemented for Mixtral.
+- Quantization is evaluated mainly for throughput; model quality effects are not
+  systematically measured.
+
+## Notes
+
+The default `SAFE_MIXTRAL_PERCENT` in `flexllmgen/mixtral_new.py` is:
+
+```text
+0 0 100 0 100 0
+```
+
+This keeps weights on disk, KV cache on GPU, and activations on GPU. For better
+performance, adjust `--percent`, batch size, and the number of micro-batches
+according to available GPU memory, CPU memory, and SSD bandwidth.
